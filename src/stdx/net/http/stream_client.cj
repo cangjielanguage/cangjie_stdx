@@ -166,20 +166,60 @@ class ClientStream {
     }
 
     private func writeNormalBody(body: InputStream, hasTrailer: Bool): Unit {
+        // RFC 9113 section 6.9.1: a peer may advertise SETTINGS_INITIAL_WINDOW_SIZE of 0,
+        // and until it grants credit no body byte can be sent. Probe the body with a
+        // one-byte read (the probe buffer is never empty: an empty-buffer read has
+        // implementation-defined behavior - custom streams may return 0 or throw, and
+        // filling streams such as BufferedInputStream would block on a zero-size read).
+        // On EOF the body is empty: no DATA frame is needed at all (a zero-length DATA
+        // frame consumes no flow-control credit) - finish here with an empty DATA frame
+        // carrying END_STREAM when there is no trailer; with a trailer the caller writes
+        // it carrying the END_STREAM flag. Otherwise keep the first byte, block until the
+        // peer opens the window, and merge it into the first full-size frame so a
+        // zero-window start does not emit a standalone 1-byte DATA frame. The loop keeps
+        // the original window-following read size, so producers which only supply
+        // window-worth of data per round and then wait for it to be consumed still make
+        // progress; frames are views of freshly allocated per-read buffers and are queued
+        // by reference, so they never alias a buffer that is written again.
         var maxFrameSize = min(Int64(engine.remoteSettings[SettingsMaxFrameSize.code]), remoteWindow.load())
-        while (true) {
-            let buf = Array<UInt8>(maxFrameSize, repeat: 0)
-            let len = body.read(buf)
+        var firstByteToWrite: ?UInt8 = None
+        if (maxFrameSize == 0) {
+            let probe = Array<UInt8>(1, repeat: 0)
+            let len = body.read(probe)
             if (len <= 0) {
-                break
+                if (!hasTrailer) {
+                    engineConn?.writeBody("".toArray(), true)
+                }
+                return
             }
+            firstByteToWrite = probe[0]
+            maxFrameSize = blockForWindowUpdate()
+        }
+        while (true) {
             if (status == Closed || (engineConn?.quit ?? false)) {
                 return
+            }
+            let buf = Array<UInt8>(maxFrameSize, repeat: 0)
+            let len = match (firstByteToWrite) {
+                case Some(v) =>
+                    buf[0] = v
+                    firstByteToWrite = None
+                    // a 1-byte window credit makes buf[1..] empty; the stored byte is
+                    // then the whole frame and merging would read into an empty buffer
+                    if (maxFrameSize > 1) {
+                        body.read(buf[1..]) + 1
+                    } else {
+                        1
+                    }
+                case None => body.read(buf)
+            }
+            if (len <= 0) {
+                break
             }
             engineConn?.writeBody(buf[0..len], false)
             maxFrameSize = min(Int64(engine.remoteSettings[SettingsMaxFrameSize.code]), remoteWindow.load())
             if (maxFrameSize == 0) {
-                maxFrameSize = min(blockForWindowUpdate(), buf.size)
+                maxFrameSize = blockForWindowUpdate()
             }
         }
         if (!hasTrailer) {
