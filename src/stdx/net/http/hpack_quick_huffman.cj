@@ -103,6 +103,16 @@ class QuickHuffmanDecoder {
 
             // decode from buffer
             let (rawByte, bitsLen) = QuickHuffman.decode(buffer)
+            if (bitsLen > bufferLen) {
+                /**
+                 * The remaining bits are fewer than the length of the matched symbol, which means
+                 * the decoder has consumed zero-fill bits beyond the end of the encoded data.
+                 * RFC 7541 (https://www.rfc-editor.org/rfc/rfc7541#section-5.2) requires that the
+                 * padding consist of at most 7 bits of the most significant bits of the EOS
+                 * symbol (all ones); any other padding MUST be treated as a decoding error.
+                 */
+                throw HpackException("Huffman padding error: '${bufferLen}' bits left, code needs '${bitsLen}' bits.")
+            }
             // collect results
             rawBytes.addLast(rawByte)
             // clear decoded bits
