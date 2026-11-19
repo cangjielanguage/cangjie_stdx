@@ -2034,7 +2034,9 @@ Function：If the user no longer needs the unread body data, they can call this 
 
 > **Note：**
 >
-> There is no need to call this API to release resources again if the user has already read the body.
+> - There is no need to call this API to release resources again if the user has already read the body.
+> - In HTTP/1.1, when the body has been fully read, the underlying connection has already been returned to the Client's connection pool for reuse by subsequent requests of the same Client; calling this API again does not close that connection, and the isClosed() method on the Resource view of this response's body still returns true after this call.
+> - The lifecycle of the underlying connection is managed by the Client, and the same connection may be reused by multiple responses in sequence: calling this API on a response whose body has been fully read does not close the underlying connection, so it does not change the isClosed() result of the body Resource of other responses that have shared this connection; if the caller's body has not been fully read, calling this API closes the underlying connection, and the isClosed() method on the body Resource of other responses that have shared this connection then returns true; the same applies when the connection is actually closed for other reasons (such as client.close() or idle timeout).
 
 ### func toString()
 
