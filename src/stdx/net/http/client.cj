@@ -45,11 +45,14 @@ public class ClientBuilder {
     public init() {}
 
     /*
-     * proxy config
+     * proxy config for requests whose target URL uses the "http" scheme.
+     * This proxy does NOT apply to "https" targets: when "httpsProxy" is not configured,
+     * https targets are connected directly instead of falling back to this proxy
+     * (same as the "http_proxy" environment variable convention).
      * By default, read "http_proxy", "https_proxy" from system env variables.
      * But if user configure proxy via this method, this proxy setting has higher priority than system proxy setting.
      *
-     * @param addr http proxy's address.
+     * @param addr http proxy's address, must use the "http" scheme.
      * @return ClientBuilder whose httpProxy has been set.
      */
     public func httpProxy(addr: String): ClientBuilder {
@@ -58,7 +61,14 @@ public class ClientBuilder {
     }
 
     /*
-     * @param addr https proxy's address.
+     * proxy config for requests whose target URL uses the "https" scheme (including HTTP/2 over TLS).
+     * This proxy does NOT apply to "http" targets: when "httpProxy" is not configured,
+     * http targets are connected directly instead of falling back to this proxy
+     * (same as the "https_proxy" environment variable convention).
+     * By default, read "http_proxy", "https_proxy" from system env variables.
+     * But if user configure proxy via this method, this proxy setting has higher priority than system proxy setting.
+     *
+     * @param addr https proxy's address, must use the "http" scheme.
      * @return ClientBuilder whose httpsProxy has been set.
      */
     public func httpsProxy(addr: String): ClientBuilder {
@@ -343,7 +353,7 @@ public class Client { // cjlint-ignore !G.ENU.01
     init() {}
 
     /**
-     * proxy setting
+     * proxy setting for requests whose target URL uses the "http" scheme.
      */
     public prop httpProxy: String {
         get() {
@@ -351,6 +361,9 @@ public class Client { // cjlint-ignore !G.ENU.01
         }
     }
 
+    /**
+     * proxy setting for requests whose target URL uses the "https" scheme.
+     */
     public prop httpsProxy: String {
         get() {
             _https_proxy

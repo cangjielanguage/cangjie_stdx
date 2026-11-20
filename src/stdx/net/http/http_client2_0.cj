@@ -27,6 +27,8 @@ class HttpClient2 <: HttpClient {
     let proxy: String
     let client: Client
     let logger: Logger
+    // the cross-scheme proxy bypass warning is emitted at most once per client
+    let crossSchemeProxyWarned = AtomicBool(false)
     let localSettings: Map<UInt16, UInt32> = HashMap<UInt16, UInt32>()
     let readTimeout: Duration
     let writeTimeout: Duration
@@ -219,6 +221,10 @@ class HttpClient2 <: HttpClient {
         let targetAddrPort: AddrPort = AddrPort(targetAddr, targetport)
         var isToProxy: Bool = false
         let hostInNoProxy = matchNoProxy(url.hostName, url.port)
+        if (proxy.isEmpty() && !hostInNoProxy) {
+            // HTTP/2 targets always use TLS, so a configured httpProxy is ignored here
+            warnIfCrossSchemeProxyIgnored(url)
+        }
         if (!proxy.isEmpty() && !hostInNoProxy) {
             // check port
             // IPv6 is not considered yet
@@ -229,6 +235,20 @@ class HttpClient2 <: HttpClient {
             isToProxy = true
         }
         return (targetAddrPort, proxyAddrPort, isToProxy)
+    }
+
+    // Proxies are scheme-scoped and HTTP/2 targets always use TLS, so only httpsProxy is honored
+    // here. When httpsProxy is absent, targets connect directly; a proxy configured for the other
+    // scheme (httpProxy) is silently ignored. Warn once per HttpClient2 instance (the HTTP/1.1
+    // and HTTP/2 clients behind one Client each emit their own warning) so the bypass is visible.
+    // The one-shot flag is consumed only when the warning is actually emitted.
+    private func warnIfCrossSchemeProxyIgnored(url: URL): Unit {
+        if (client.httpProxy.isEmpty() || !logger.enabled(LogLevel.WARN)
+            || !crossSchemeProxyWarned.compareAndSwap(false, true)) {
+            return
+        }
+        httpLogWarn(logger,
+            "[HttpClient2#request] httpProxy '${safeProxyUrl(client.httpProxy)}' does not apply to https targets; this request to host:${url.hostName} connects directly. Configure httpsProxy (or the https_proxy environment variable) if proxying is intended.")
     }
 }
 
