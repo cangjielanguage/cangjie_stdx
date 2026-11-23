@@ -624,23 +624,236 @@ func parseAttributes(cookie: Cookie, cookieAttributesList: Array<String>, defaul
     }
 }
 
+// delimiters of a cookie-date per RFC 6265 5.1.1:
+// %x09, %x20-2F, %x3B-40, %x5B-60, %x7B-7E
+func isCookieDateDelimiter(b: Byte): Bool {
+    return b == 0x09 || (b >= 0x20 && b <= 0x2F) || (b >= 0x3B && b <= 0x40) ||
+        (b >= 0x5B && b <= 0x60) || (b >= 0x7B && b <= 0x7E)
+}
+
+// non-digit of RFC 6265 5.1.1: %x00-2F / %x3A-FF, i.e. any byte other than
+// the digits %x30-39 (delimiter bytes cannot occur inside a date-token)
+func isCookieDateNonDigit(b: Byte): Bool {
+    return b < 0x30 || b > 0x39
+}
+
+// divide the cookie-date into date-tokens, RFC 6265 5.1.1.
+func splitCookieDateTokens(date: String): ArrayList<Array<Byte>> {
+    let tokens = ArrayList<Array<Byte>>()
+    let bytes = date.toArray()
+    var start = -1
+    for (i in 0..bytes.size) {
+        if (isCookieDateDelimiter(bytes[i])) {
+            if (start != -1) {
+                tokens.add(bytes[start..i])
+                start = -1
+            }
+        } else if (start == -1) {
+            start = i
+        }
+    }
+    if (start != -1) {
+        tokens.add(bytes[start..bytes.size])
+    }
+    return tokens
+}
+
+// time = hms-time ( non-digit *OCTET ), hms-time = 1*2DIGIT ":" 1*2DIGIT ":" 1*2DIGIT
+func parseCookieTimeToken(token: Array<Byte>): ?(Int64, Int64, Int64) {
+    var i = 0
+    let values = Array<Int64>(3, repeat: 0)
+    for (field in 0..3) {
+        var n = 0
+        var value: Int64 = 0
+        while (i < token.size && n < 2 && token[i] >= b'0' && token[i] <= b'9') {
+            value = value * 10 + Int64(token[i] - b'0')
+            i++
+            n++
+        }
+        if (n == 0) {
+            return None
+        }
+        values[field] = value
+        if (field < 2) {
+            if (i >= token.size || token[i] != b':') {
+                return None
+            }
+            i++
+        }
+    }
+    // the remainder must be empty or start with a non-digit byte
+    if (i < token.size && !isCookieDateNonDigit(token[i])) {
+        return None
+    }
+    return Some((values[0], values[1], values[2]))
+}
+
+// day-of-month = 1*2DIGIT ( non-digit *OCTET )
+func parseCookieDayToken(token: Array<Byte>): ?Int64 {
+    var i = 0
+    var value: Int64 = 0
+    var n = 0
+    while (i < token.size && n < 2 && token[i] >= b'0' && token[i] <= b'9') {
+        value = value * 10 + Int64(token[i] - b'0')
+        i++
+        n++
+    }
+    if (n == 0 || (i < token.size && !isCookieDateNonDigit(token[i]))) {
+        return None
+    }
+    return Some(value)
+}
+
+// year = 2*4DIGIT ( non-digit *OCTET )
+func parseCookieYearToken(token: Array<Byte>): ?Int64 {
+    var i = 0
+    var value: Int64 = 0
+    var n = 0
+    while (i < token.size && n < 4 && token[i] >= b'0' && token[i] <= b'9') {
+        value = value * 10 + Int64(token[i] - b'0')
+        i++
+        n++
+    }
+    if (n < 2 || (i < token.size && !isCookieDateNonDigit(token[i]))) {
+        return None
+    }
+    return Some(value)
+}
+
+// month = ( "jan" / "feb" / ... / "dec" ) *OCTET, case-insensitive:
+// the first 3 bytes must be a month-name prefix, any *OCTET may follow
+// inside the same token (e.g. "june", "september")
+func parseCookieMonthToken(token: Array<Byte>): ?Int64 {
+    if (token.size < 3) {
+        return None
+    }
+    for (i in 0..3) {
+        let c = token[i]
+        if (!((c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z'))) {
+            return None
+        }
+    }
+    let prefix = String.fromUtf8(token[0..3]).toLower()
+    return match (prefix) {
+        case "jan" => Some(1)
+        case "feb" => Some(2)
+        case "mar" => Some(3)
+        case "apr" => Some(4)
+        case "may" => Some(5)
+        case "jun" => Some(6)
+        case "jul" => Some(7)
+        case "aug" => Some(8)
+        case "sep" => Some(9)
+        case "oct" => Some(10)
+        case "nov" => Some(11)
+        case "dec" => Some(12)
+        case _ => None
+    }
+}
+
+// accumulator for the fields of a cookie-date, RFC 6265 5.1.1
+struct CookieDateFields {
+    var hour: Int64 = 0
+    var minute: Int64 = 0
+    var second: Int64 = 0
+    var dayOfMonth: Int64 = 0
+    var month: Int64 = 0
+    var year: Int64 = 0
+    var foundTime = false
+    var foundDayOfMonth = false
+    var foundMonth = false
+    var foundYear = false
+
+    // dispatch one date-token to the first matching production, in the
+    // order defined by RFC 6265 5.1.1: time, day-of-month, month, year
+    mut func matchToken(token: Array<Byte>): Unit {
+        if (!foundTime) {
+            if (let Some(v) <- parseCookieTimeToken(token)) {
+                foundTime = true
+                hour = v[0]
+                minute = v[1]
+                second = v[2]
+                return
+            }
+        }
+        if (!foundDayOfMonth) {
+            if (let Some(d) <- parseCookieDayToken(token)) {
+                foundDayOfMonth = true
+                dayOfMonth = d
+                return
+            }
+        }
+        if (!foundMonth) {
+            if (let Some(m) <- parseCookieMonthToken(token)) {
+                foundMonth = true
+                month = m
+                return
+            }
+        }
+        if (!foundYear) {
+            if (let Some(y) <- parseCookieYearToken(token)) {
+                foundYear = true
+                year = y
+                return
+            }
+        }
+    }
+
+    // apply the two-digit year heuristic and fail if any field is out of
+    // range, RFC 6265 5.1.1, then build the UTC DateTime
+    func toDateTime(): ?DateTime {
+        var adjustedYear = year
+        if (adjustedYear >= 70 && adjustedYear <= 99) {
+            adjustedYear += 1900
+        } else if (adjustedYear <= 69) {
+            adjustedYear += 2000
+        }
+        if (dayOfMonth < 1 || dayOfMonth > 31 || adjustedYear < 1601 || hour > 23 ||
+            minute > 59 || second > 59) {
+            return None
+        }
+        try {
+            return Some(DateTime.ofUTC(year: adjustedYear, month: month, dayOfMonth: dayOfMonth,
+                hour: hour, minute: minute, second: second))
+        } catch (e: Exception) {
+            // e.g. the day-of-month does not exist in the month
+            return None
+        }
+    }
+}
+
+// Parse a cookie date per the lenient algorithm of RFC 6265 5.1.1.
+// Accepts RFC 1123, RFC 850, asctime and real-world variants:
+// case-insensitive month names, flexible delimiters and 2-digit years.
+// Returns None if the date does not conform to the algorithm.
+func parseCookieDate(date: String): ?DateTime {
+    var fields = CookieDateFields()
+    for (token in splitCookieDateTokens(date)) {
+        fields.matchToken(token)
+    }
+    if (!fields.foundTime || !fields.foundDayOfMonth || !fields.foundMonth || !fields.foundYear) {
+        return None
+    }
+    return fields.toDateTime()
+}
+
 func parseExpires(cookie: Cookie, attributeValue: String) {
     if (attributeValue.isEmpty()) {
         return true
     }
-    try {
-        let time = DateTime.parse(attributeValue, DateTimeFormat.RFC1123)
-        if (!isCookieExpiresValid(time.year)) {
+    match (parseCookieDate(attributeValue)) {
+        case Some(time) =>
+            if (!isCookieExpiresValid(time.year)) {
+                return true
+            }
+            cookie._expires = time
+            return false
+        case None =>
+            // if the attribute-value failed to parse as a cookie date,
+            // ignore the cookie-av
+            // RFC 6265 5.2.1.
             return true
-        }
-        cookie._expires = time
-    // if the attribute-value failed to parse as a cookie date,
-    // ignore the cookie-av
-    // RFC 6265 5.2.1.
-    } catch (e: TimeParseException) {
-        return true
     }
-    return false
 }
 
 /**
