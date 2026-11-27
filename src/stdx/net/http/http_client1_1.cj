@@ -79,17 +79,18 @@ class HttpClient1 <: HttpClient {
 
         let httpEngine: HttpEngine1
         let connnectKey: ConnectMapKey = match ((isToProxy, isToHttpsProxy)) {
-            case (false, _) => ConnectMapKey(targetAddrPort, None<AddrPort>)
-            case (true, false) => ConnectMapKey(proxyAddrPort.getOrThrow(), None<AddrPort>)
-            case (true, true) => ConnectMapKey(targetAddrPort, proxyAddrPort)
+            case (false, _) => ConnectMapKey(targetAddrPort, None<AddrPort>, "")
+            case (true, false) => ConnectMapKey(proxyAddrPort.getOrThrow(), None<AddrPort>, "")
+            case (true, true) => ConnectMapKey(targetAddrPort, proxyAddrPort, resolveProxyAuth(request, httpsProxy))
         }
         synchronized(mapMtx) {
             if (isClosed) {
                 throw HttpException("Client is already closed.")
             }
             httpEngine = match (isToProxy) {
-                case false => h1EngineMap.getIfAbsent(connnectKey, HttpEngine1(targetAddrPort, client, this))
-                case true => h1EngineMap.getIfAbsent(connnectKey, HttpEngine1(proxyAddrPort.getOrThrow(), client, this))
+                case false => h1EngineMap.getIfAbsent(connnectKey, HttpEngine1(targetAddrPort, client, this, ""))
+                case true => h1EngineMap.getIfAbsent(connnectKey,
+                    HttpEngine1(proxyAddrPort.getOrThrow(), client, this, connnectKey.proxyAuth))
             }
         }
 
@@ -304,7 +305,8 @@ class HttpEngine1 {
     HttpEngine1(
         let addrport: AddrPort,
         let client: Client,
-        let httpClient1: HttpClient1
+        let httpClient1: HttpClient1,
+        let proxyAuth: String
     ) {
         connector = client.connector
         tlsConfig = client.getTlsConfig()
@@ -645,10 +647,10 @@ class HttpEngine1 {
         let headers = HttpHeaders()
         let host = request.headers.getFirst("Host") ?? (request.url.hostName + ":" + request.url.port.ifEmpty("443"))
         headers.add("Host", host)
-        let proxyUrl = URL.parse(client.httpsProxy)
-        if (let Some(auth) <- parseProxyAuth(proxyUrl)) {
-            headers.add("proxy-authorization", auth)
+        if (!proxyAuth.isEmpty()) {
+            headers.add("proxy-authorization", proxyAuth)
         }
+        let proxyUrl = URL.parse(client.httpsProxy)
         let safeProxyUrl = "${proxyUrl.scheme}://${proxyUrl.hostName}:${proxyUrl.port}"
         httpLogDebug(logger, "[HttpEngine1#getTunnelConnector] Client1_1 getTunnelConnector,https proxy:${safeProxyUrl}")
         let req = HttpRequestBuilder().connect().url(client.httpsProxy).version(HTTP1_1).setHeaders(headers).build()
@@ -974,7 +976,7 @@ class ConnNode <: BodyProviderConn {
         bufferBuilder.append(r' ')
         bufferBuilder.append(request.version.toString())
         bufferBuilder.append("\r\n")
-        bufferBuilder.append(toHeaderString(request.headers))
+        bufferBuilder.append(toHeaderString(request.headers, isToHttpsProxy))
 
         let headerSize = bufferBuilder.size
         // send request line and headers
@@ -1427,7 +1429,7 @@ class ConnNode <: BodyProviderConn {
     }
 }
 
-func toHeaderString(httpHeaders: HttpHeaders): StringBuilder {
+func toHeaderString(httpHeaders: HttpHeaders, excludeProxyAuth: Bool): StringBuilder {
     let stringBuilder = StringBuilder()
     let host = httpHeaders.getFirst("host") ?? throw HttpException("Request headers must contain 'host' field.")
     // a user agent that sends Host should send it as the
@@ -1436,7 +1438,13 @@ func toHeaderString(httpHeaders: HttpHeaders): StringBuilder {
     stringBuilder.append(host)
     stringBuilder.append("\r\n")
     httpHeaders.del("host")
-    httpHeaders.writeTo(stringBuilder)
+    if (excludeProxyAuth) {
+        // RFC 9110 11.7.1: proxy credentials must not be forwarded to the
+        // origin server; exclude them from serialization non-destructively
+        httpHeaders.writeTo(stringBuilder, "proxy-authorization")
+    } else {
+        httpHeaders.writeTo(stringBuilder)
+    }
     httpHeaders.set("host", host)
     return stringBuilder
 }

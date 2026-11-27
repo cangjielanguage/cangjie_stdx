@@ -144,7 +144,16 @@ public class HttpHeaders <: Iterable<(String, Collection<String>)> {
     }
 
     func writeTo(buf: StringBuilder): Unit {
+        writeTo(buf, "")
+    }
+
+    // serialize headers while skipping the excluded field name
+    // (case insensitive), leaving the headers object itself untouched
+    func writeTo(buf: StringBuilder, exclude: String): Unit {
         for ((n, v) in map) {
+            if (n == Str(exclude)) {
+                continue
+            }
             if (n == Str("set-cookie")) {
                 buf.append("set-cookie")
                 buf.append(": ")

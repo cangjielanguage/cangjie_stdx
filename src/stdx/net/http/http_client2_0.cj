@@ -88,8 +88,8 @@ class HttpClient2 <: HttpClient {
             req.headers.set("host", "${targetAddrPort.addr}:${targetAddrPort.port}")
         }
         let connnectKey: ConnectMapKey = match ((isToProxy)) {
-            case false => ConnectMapKey(targetAddrPort, None<AddrPort>)
-            case true => ConnectMapKey(targetAddrPort, proxyAddrPort)
+            case false => ConnectMapKey(targetAddrPort, None<AddrPort>, "")
+            case true => ConnectMapKey(targetAddrPort, proxyAddrPort, resolveProxyAuth(req, proxy))
         }
         var httpEngine: HttpClientEngine2
         synchronized(engineLock) {
@@ -162,14 +162,14 @@ class HttpClient2 <: HttpClient {
         let sa = IPSocketAddress(ips[0], addrPort.port)
         let tmpConn = match (isToProxy) {
             case false => connector(sa)
-            case true => getTunnelConnector(key.addrPort)
+            case true => getTunnelConnector(key)
         }
         // alpnProtocolsList have been checked before HttpClient2 initial, no need to check again
         if (let Some(conn) <- (tmpConn as TlsConnection)) {
             if (logger.enabled(LogLevel.DEBUG)) {
                 httpLogDebug(logger, "[HttpClient2#createEngine] Reused existing TLS connection.")
             }
-            return HttpClientEngine2(conn, localSettings, logger, readTimeout, writeTimeout)
+            return HttpClientEngine2(conn, localSettings, logger, readTimeout, writeTimeout, isToProxy)
         }
         let tlsConn: TlsConnection
         try {
@@ -197,15 +197,15 @@ class HttpClient2 <: HttpClient {
             tlsConn.close()
             throw NegotiateException()
         }
-        return HttpClientEngine2(tlsConn, localSettings, logger, readTimeout, writeTimeout)
+        return HttpClientEngine2(tlsConn, localSettings, logger, readTimeout, writeTimeout, isToProxy)
     }
 
-    func getTunnelConnector(addrPort: AddrPort): StreamingSocket {
+    func getTunnelConnector(key: ConnectMapKey): StreamingSocket {
+        let addrPort = key.addrPort
         let headers = HttpHeaders()
         headers.add("Host", addrPort.addr + ":" + addrPort.port.toString())
-        let proxyUrl = URL.parse(proxy)
-        if (let Some(auth) <- parseProxyAuth(proxyUrl)) {
-            headers.add("proxy-authorization", auth)
+        if (!key.proxyAuth.isEmpty()) {
+            headers.add("proxy-authorization", key.proxyAuth)
         }
         httpLogDebug(logger, "[HttpClient2#getTunnelConnector] Client2_0 getTunnelConnector,host=${addrPort.addr}:${addrPort.port}")
         let (resp, conn) = client.connect(proxy, header: headers)
@@ -239,6 +239,10 @@ class HttpClientEngine2 {
     let conn: BufferedConn
     let quit: AtomicBool = AtomicBool(false)
     var closing: Bool = false
+    // whether this engine's connection goes through a CONNECT tunnel;
+    // tunnel requests are sent to the origin server, so proxy credentials
+    // must never be serialized onto these streams
+    let isToProxy: Bool
     // max stream id can be create in this connection, can be changed by goaway
     var maxStreamId: UInt32 = MAX_STREAM_ID
 
@@ -279,7 +283,7 @@ class HttpClientEngine2 {
     let writeTimeout: Duration
 
     init(socket: StreamingSocket, settings: Map<UInt16, UInt32>, logger: Logger, readTimeout: Duration,
-        writeTimeout: Duration) {
+        writeTimeout: Duration, isToProxy: Bool) {
         this.conn = BufferedConn(socket)
         this.conn.logger = logger
         this.fieldsWriter = FieldsWriter(conn.bufferedWriter)
@@ -289,6 +293,7 @@ class HttpClientEngine2 {
         this.decoder = Decoder(encoder, name: "HttpClientEngine2", _logger: logger)
         this.readTimeout = readTimeout
         this.writeTimeout = writeTimeout
+        this.isToProxy = isToProxy
 
         // init SETTINGS_HEADER_TABLE_SIZE by user config
         decoder.setHeaderTableSizeLimit(Int64(localSettings[SettingsHeaderTableSize.code]))

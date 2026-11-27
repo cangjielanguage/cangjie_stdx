@@ -50,10 +50,10 @@ struct AddrPort <: ToString & Hashable & Equatable<AddrPort> {
 }
 
 struct ConnectMapKey <: ToString & Hashable & Equatable<ConnectMapKey> {
-    ConnectMapKey(let addrPort: AddrPort, let httpsProxy: Option<AddrPort>) {}
+    ConnectMapKey(let addrPort: AddrPort, let httpsProxy: Option<AddrPort>, let proxyAuth: String) {}
 
     public operator func ==(rhs: ConnectMapKey): Bool {
-        return httpsProxy == rhs.httpsProxy && addrPort == rhs.addrPort
+        return proxyAuth == rhs.proxyAuth && httpsProxy == rhs.httpsProxy && addrPort == rhs.addrPort
     }
 
     public operator func !=(rhs: ConnectMapKey): Bool {
@@ -70,6 +70,7 @@ struct ConnectMapKey <: ToString & Hashable & Equatable<ConnectMapKey> {
         }
         df.write(addrPort.addr)
         df.write(addrPort.port)
+        df.write(proxyAuth)
         df.finish()
     }
 
@@ -78,7 +79,12 @@ struct ConnectMapKey <: ToString & Hashable & Equatable<ConnectMapKey> {
             case Some(v) => "proxy=${v.addr}:${v.port};"
             case None => ""
         }
-        "target=${addrPort.addr}:${addrPort.port};${httpsProxyString}"
+        let authString = if (proxyAuth.isEmpty()) {
+            "auth=none;"
+        } else {
+            "auth=present;"
+        }
+        "target=${addrPort.addr}:${addrPort.port};${httpsProxyString}${authString}"
     }
 }
 
