@@ -132,6 +132,8 @@ Functionality: Gets the maximum HTTP/2 header size supported by the client. This
 
 This configuration only applies to the receiving direction (i.e., the response headers received by the client). The total size limit of the header list in the sending direction (i.e., the request headers and trailers sent by the client) is advertised by the server through the HTTP/2 SETTINGS_MAX_HEADER_LIST_SIZE setting, and an HttpException is thrown when the limit is exceeded.
 
+In addition, to defend against memory exhaustion caused by maliciously crafted header blocks, the client also enforces an independent limit on the HPACK-encoded byte count of a header block before decoding: when the cumulative encoded size of a header block (from the HEADERS frame through all CONTINUATION frames) exceeds min(maxHeaderListSize × 4, 256 KiB), the connection is closed (ENHANCE_YOUR_CALM). Because this limit takes the smaller of the two values, a single header block cannot exceed 256 KiB of encoded bytes even if this configuration keeps its default UInt32.Max; this hard limit cannot be adjusted through this configuration.
+
 Type: UInt32
 
 ### prop poolSize
@@ -732,6 +734,8 @@ public func maxHeaderListSize(size: UInt32): ClientBuilder
 Function: Get the maximum header size supported by the client's HTTP/2. This size refers to the maximum allowed total length of all header fields in the response headers, including the length of all field names (name), field values (value), and the pseudo-header overhead automatically added for each field (typically 32 bytes per field, which includes the pseudo-header information added by the HTTP/2 protocol itself). By default, this maximum length is set to UInt32.Max.
 
 This configuration only applies to the receiving direction (i.e., the response headers received by the client). The total size limit of the header list in the sending direction (i.e., the request headers and trailers sent by the client) is advertised by the server through the HTTP/2 SETTINGS_MAX_HEADER_LIST_SIZE setting, and an HttpException is thrown when the limit is exceeded.
+
+In addition, to defend against memory exhaustion caused by maliciously crafted header blocks, the client also enforces an independent limit on the HPACK-encoded byte count of a header block before decoding: when the cumulative encoded size of a header block (from the HEADERS frame through all CONTINUATION frames) exceeds min(maxHeaderListSize × 4, 256 KiB), the connection is closed (ENHANCE_YOUR_CALM). Because this limit takes the smaller of the two values, a single header block cannot exceed 256 KiB of encoded bytes even if this configuration keeps its default UInt32.Max; this hard limit cannot be adjusted through this configuration.
 
 Parameters:
 
@@ -2749,6 +2753,8 @@ Functionality: Gets the maximum HTTP/2 header size supported by the server. This
 
 The server advertises this value to clients through the HTTP/2 SETTINGS_MAX_HEADER_LIST_SIZE setting. When the total size of the request headers and trailers sent by the client exceeds this value, the client will throw an HttpException.
 
+In addition, to defend against memory exhaustion caused by maliciously crafted header blocks, the server also enforces an independent limit on the HPACK-encoded byte count of a header block before decoding: when the cumulative encoded size of a header block (from the HEADERS frame through all CONTINUATION frames) exceeds min(maxHeaderListSize × 4, 256 KiB) (32768 bytes under the default configuration), the connection is closed (ENHANCE_YOUR_CALM). The 256 KiB part of this hard limit cannot be adjusted through this configuration.
+
 Type: UInt32
 
 ### prop maxRequestBodySize
@@ -2943,7 +2949,8 @@ h2 Request Validation and Processing:
 - CONNECT method is only supported in [WebSocket](http_package_classes.md#class-websocket) upgrade scenarios, otherwise closes stream;
 - Pseudo-headers must include ":method", ":scheme", ":path". ":method" value must consist of token characters, ":scheme" must be "https", ":path" cannot be empty, otherwise closes stream;
 - Trailer entry names declared in the "trailer" header are kept, undeclared entries are no longer automatically removed, but fields forbidden by HTTP semantics are still ignored;
-- Request headers size cannot exceed maxHeaderListSize, otherwise closes connection.
+- Request headers size cannot exceed maxHeaderListSize, otherwise closes connection;
+- The cumulative HPACK-encoded size of a request header block (from the HEADERS frame through all CONTINUATION frames) cannot exceed min(maxHeaderListSize × 4, 256 KiB), otherwise closes connection (ENHANCE_YOUR_CALM).
 
 h2 Response Validation and Processing:
 
@@ -3288,6 +3295,8 @@ public func maxHeaderListSize(size: UInt32): ServerBuilder
 Function: Sets the maximum HTTP/2 header size supported by the server. This size refers to the maximum allowed total length of all header fields in the request headers, including field names, values, and pseudo-header overhead (typically 32 bytes per field). Default is 8192.
 
 The server advertises this value to clients through the HTTP/2 SETTINGS_MAX_HEADER_LIST_SIZE setting. When the total size of the request headers and trailers sent by the client exceeds this value, the client will throw an HttpException.
+
+In addition, to defend against memory exhaustion caused by maliciously crafted header blocks, the server also enforces an independent limit on the HPACK-encoded byte count of a header block before decoding: when the cumulative encoded size of a header block (from the HEADERS frame through all CONTINUATION frames) exceeds min(maxHeaderListSize × 4, 256 KiB) (32768 bytes under the default configuration), the connection is closed (ENHANCE_YOUR_CALM). The 256 KiB part of this hard limit cannot be adjusted through this configuration.
 
 Parameters:
 

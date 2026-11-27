@@ -518,22 +518,57 @@ class HttpClientEngine2 {
                 }
                 createPushStream(pf)
                 readAndDecodeHeaders(pf.streamId, pf.fieldBlock, pf.headerEnd, false, pushId: pf.promisedId)
-            // connection level flow control, send same size window update when read data frame
-            // except for receive data > window , receive would never block
+            // connection level flow control: the connection window is only re-credited
+            // when the DATA frame is consumed (dequeued by the user) or dropped, never
+            // on arrival. Re-crediting on arrival lets a malicious server grow the
+            // buffered response body unboundedly when the user never reads it.
             case df: DataFrame =>
-                if (localWindow.load() < 100 * 1024 * 1024) {
-                    sendWindowUpdate(100 * 1024 * 1024)
-                }
                 localWindow.fetchSub(df.payloadLen)
                 processStream(df)
             case _ => processStream(frame)
         }
     }
 
-    // decode header blocks
-    // the first HEADERS_FRAME or PUSH_PROMISE_FRAME is already read
+    /**
+     * Decode the field block of a response: the first HEADERS/PUSH_PROMISE
+     * frame (already read) plus all its CONTINUATION frames.
+     *
+     * Limit the total wire bytes buffered for one field block: a malicious
+     * server can either keep the header block open (never set END_HEADERS)
+     * to grow memory unboundedly, or deliver an oversized block in a single
+     * HEADERS frame when the advertised SETTINGS_MAX_FRAME_SIZE exceeds
+     * this limit. The first frame is checked before any buffering, and the
+     * accumulated size is re-checked on every CONTINUATION frame.
+     * NOTE: maxHeaderListSize bounds the decoded header list size
+     * (RFC 9113, section 6.5.2); the wire envelope above it covers the
+     * HPACK Huffman expansion (see MAX_HEADER_BLOCK_WIRE_FACTOR). The
+     * authoritative decoded-size check still happens in Decoder.decode.
+     * See also RFC 9113, sections 10.5 and 10.5.1 (Limits on Field Block
+     * Size); closing the connection releases the block from further
+     * processing.
+     *
+     * @param streamId the stream the field block belongs to.
+     * @param fieldBlock payload of the first HEADERS/PUSH_PROMISE frame.
+     * @param headerEndFlag whether END_HEADERS is set on the first frame.
+     * @param streamEndFlag whether END_STREAM is set on the first frame.
+     * @param pushId the promised stream id of a PUSH_PROMISE, 0 otherwise.
+     *
+     * @throws HttpConnectionException, if the field block exceeds the wire
+     * envelope (ENHANCE_YOUR_CALM), or the CONTINUATION sequence is missing
+     * or interrupted (ProtocolError).
+     * @throws HpackException, if decoding the field block fails.
+     * @throws SocketException, ConnectionException or TlsException, if
+     * something wrong with the socket while reading CONTINUATION frames.
+     */
     private func readAndDecodeHeaders(streamId: UInt32, fieldBlock: Array<UInt8>, headerEndFlag: Bool,
         streamEndFlag: Bool, pushId!: UInt32 = 0): Unit {
+        let blockLimit = min(decoder.maxHeaderListSize * MAX_HEADER_BLOCK_WIRE_FACTOR,
+            MAX_HEADER_BLOCK_WIRE_CAP)
+        var blockBytes = Int64(fieldBlock.size)
+        if (blockLimit > 0 && blockBytes > blockLimit) {
+            throw HttpConnectionException(EnhanceYourCalm,
+                "Accumulated header block size '${blockBytes}' exceeds maximum header list size '${blockLimit}'.")
+        }
         let fieldsBlocks = ArrayList<UInt8>()
         fieldsBlocks.add(all: fieldBlock)
         var headerEnd = headerEndFlag
@@ -551,6 +586,11 @@ class HttpClientEngine2 {
             if (cf.streamId != streamId) {
                 throw HttpConnectionException(ProtocolError, "Unexpected Continuation on stream '${streamId}'.")
             }
+            blockBytes += Int64(cf.fieldBlock.size)
+            if (blockLimit > 0 && blockBytes > blockLimit) {
+                throw HttpConnectionException(EnhanceYourCalm,
+                    "Accumulated header block size '${blockBytes}' exceeds maximum header list size '${blockLimit}'.")
+            }
             fieldsBlocks.add(all: cf.fieldBlock)
             headerEnd = cf.headerEnd
         }
@@ -567,6 +607,11 @@ class HttpClientEngine2 {
             // receive frame from purged streams or shutdown frame ,ignore
             case None =>
                 httpLogDebug(logger, "[HttpClientEngine2#processStream] get stream failed ${frame.streamId}")
+                // the frame is dropped without being buffered, re-credit the
+                // connection window so the peer can still send data on other streams
+                if (let Some(df) <- (frame as DataFrame)) {
+                    sendWindowUpdate(df.payloadLen)
+                }
                 return
         }
         try {
@@ -577,6 +622,11 @@ class HttpClientEngine2 {
             throw e
         } catch (e: HttpStreamException) {
             httpLogWarn(logger, "[HttpClientEngine2#processStream] stream exception occurred: ${e}")
+            // the frame was rejected before being buffered, re-credit the
+            // connection window so the peer can still send data on other streams
+            if (let Some(df) <- (frame as DataFrame)) {
+                sendWindowUpdate(df.payloadLen)
+            }
             stream.close(e.h2Error)
         }
     }
@@ -914,6 +964,14 @@ class HttpClientEngine2 {
         )
         localWindow.fetchAdd(increment)
         outputQueue.send(WindowUpdateFrame(0, increment), CONTROL_PRIORITY)
+    }
+
+    /*
+     * re-credit the connection window when a DATA frame has been consumed
+     * (dequeued by the user) or dropped; called from ClientStream
+     */
+    func onConnDataConsumed(increment: UInt32): Unit {
+        sendWindowUpdate(increment)
     }
 
     private func onSettingsRead(frame: SettingsFrame): Unit {

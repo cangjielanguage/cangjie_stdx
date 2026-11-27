@@ -475,6 +475,8 @@ public prop maxHeaderListSize: UInt32
 
 该配置仅作用于接收方向（即客户端接收的响应头部）。发送方向（即客户端发送的请求头与 trailer）的头部列表总大小上限由服务端通过 HTTP/2 设置帧 SETTINGS_MAX_HEADER_LIST_SIZE 宣告，发送超限时将抛出 HttpException。
 
+此外，为防御恶意构造的头部块耗尽内存，客户端在解码前还会对头部块的 HPACK 编码字节数施加独立上限：接收方向的头部块（从 HEADERS 帧到全部 CONTINUATION 帧）的累计编码字节数超过 min(maxHeaderListSize × 4, 256 KiB) 时，连接将被关闭（ENHANCE_YOUR_CALM）。由于该上限取二者较小值，即使本配置保持默认 UInt32.Max，单个头部块的编码字节数也不能超过 256 KiB，该硬上限不可通过本配置调整。
+
 类型：UInt32
 
 示例：
@@ -1950,6 +1952,8 @@ public func maxHeaderListSize(size: UInt32): ClientBuilder
 功能：获取客户端支持的 HTTP/2 最大头部（Header）大小。这个大小指的是响应头部中所有头部字段（Header Field）的最大允许长度之和，其中包括所有字段名称（name）的长度、字段值（value）的长度以及每个字段自动添加的伪头开销（通常每个字段会有 32 字节的开销，这包括了 HTTP/2 协议本身为头部字段添加的伪头部信息）。默认情况下，这个最大长度被设置为 UInt32.Max。
 
 该配置仅作用于接收方向（即客户端接收的响应头部）。发送方向（即客户端发送的请求头与 trailer）的头部列表总大小上限由服务端通过 HTTP/2 设置帧 SETTINGS_MAX_HEADER_LIST_SIZE 宣告，发送超限时将抛出 HttpException。
+
+此外，为防御恶意构造的头部块耗尽内存，客户端在解码前还会对头部块的 HPACK 编码字节数施加独立上限：接收方向的头部块（从 HEADERS 帧到全部 CONTINUATION 帧）的累计编码字节数超过 min(maxHeaderListSize × 4, 256 KiB) 时，连接将被关闭（ENHANCE_YOUR_CALM）。由于该上限取二者较小值，即使本配置保持默认 UInt32.Max，单个头部块的编码字节数也不能超过 256 KiB，该硬上限不可通过本配置调整。
 
 参数：
 
@@ -7302,6 +7306,8 @@ public prop maxHeaderListSize: UInt32
 
 服务端会将该值通过 HTTP/2 设置帧 SETTINGS_MAX_HEADER_LIST_SIZE 宣告给客户端，客户端发送的请求头与 trailer 的头部列表总大小超过该值时，客户端将抛出 HttpException。
 
+此外，为防御恶意构造的头部块耗尽内存，服务端在解码前还会对头部块的 HPACK 编码字节数施加独立上限：接收方向的头部块（从 HEADERS 帧到全部 CONTINUATION 帧）的累计编码字节数超过 min(maxHeaderListSize × 4, 256 KiB)（默认配置下即 32768 字节）时，连接将被关闭（ENHANCE_YOUR_CALM）。该硬上限中的 256 KiB 部分不可通过本配置调整。
+
 类型：UInt32
 
 示例：
@@ -7834,7 +7840,8 @@ h2 request 检查和处理：
 - 仅在升级 [WebSocket](http_package_classes.md#class-websocket) 场景下支持 CONNECT 方法，否则关闭流；
 - pseudo headers 中，必须包含 ":method"、":scheme"、":path"，其中 ":method" 值必须由 tokens 字符组成，":scheme" 值必须为 "https"，":path" 不能为空，否则关闭流；
 - trailer 中条目的 name 若被包含在 "trailer" 头中则保留，未声明的条目不再自动删除，但 HTTP 语义禁止的字段仍会被忽略；
-- request headers 大小不能超过 maxHeaderListSize，否则关闭连接。
+- request headers 大小不能超过 maxHeaderListSize，否则关闭连接；
+- request headers 头部块（从 HEADERS 帧到全部 CONTINUATION 帧）的累计 HPACK 编码字节数不能超过 min(maxHeaderListSize × 4, 256 KiB)，否则关闭连接（ENHANCE_YOUR_CALM）。
 
 h2 response 检查和处理：
 
@@ -8841,6 +8848,8 @@ public func maxHeaderListSize(size: UInt32): ServerBuilder
 功能：设定服务端支持的 HTTP/2 最大头部（Header）大小。这个大小指的是请求头部中所有头部字段（Header Field）的最大允许长度之和，其中包括所有字段名称（name）的长度、字段值（value）的长度以及每个字段自动添加的伪头开销（通常每个字段会有 32 字节的开销，这包括了 HTTP/2 协议本身为头部字段添加的伪头部信息）。默认情况下，这个最大长度被设置为 8192。
 
 服务端会将该值通过 HTTP/2 设置帧 SETTINGS_MAX_HEADER_LIST_SIZE 宣告给客户端，客户端发送的请求头与 trailer 的头部列表总大小超过该值时，客户端将抛出 HttpException。
+
+此外，为防御恶意构造的头部块耗尽内存，服务端在解码前还会对头部块的 HPACK 编码字节数施加独立上限：接收方向的头部块（从 HEADERS 帧到全部 CONTINUATION 帧）的累计编码字节数超过 min(maxHeaderListSize × 4, 256 KiB)（默认配置下即 32768 字节）时，连接将被关闭（ENHANCE_YOUR_CALM）。该硬上限中的 256 KiB 部分不可通过本配置调整。
 
 参数：
 
