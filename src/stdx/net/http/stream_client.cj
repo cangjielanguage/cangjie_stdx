@@ -170,6 +170,13 @@ class ClientStream {
     }
 
     private func writeNormalBody(body: InputStream, hasTrailer: Bool): Unit {
+        // A previous send attempt on the same request (a transparent retry on
+        // a fresh engine after the pooled connection died) may have consumed
+        // part of the stream. HttpBufferedBody caches every chunk read so far:
+        // replay the cached bytes before consuming the remaining stream,
+        // mirroring the H1 writeBodyByCT/writeBodyByChunk behavior, so the
+        // retried request carries the complete body instead of a truncated one.
+        replayBufferedBody(body)
         // RFC 9113 section 6.9.1: a peer may advertise SETTINGS_INITIAL_WINDOW_SIZE of 0,
         // and until it grants credit no body byte can be sent. Probe the body with a
         // one-byte read (the probe buffer is never empty: an empty-buffer read has
@@ -185,6 +192,11 @@ class ClientStream {
         // window-worth of data per round and then wait for it to be consumed still make
         // progress; frames are views of freshly allocated per-read buffers and are queued
         // by reference, so they never alias a buffer that is written again.
+        // The probe also covers the replay above: the replayed cache may end
+        // exactly on a stream window boundary (e.g. cache size == the server's
+        // initial window), leaving remoteWindow at 0 here, and a zero-length
+        // read below would otherwise make body.read return 0 and silently
+        // truncate the remaining body.
         var maxFrameSize = min(Int64(engine.remoteSettings[SettingsMaxFrameSize.code]), remoteWindow.load())
         var firstByteToWrite: ?UInt8 = None
         if (maxFrameSize == 0) {
@@ -199,6 +211,37 @@ class ClientStream {
             firstByteToWrite = probe[0]
             maxFrameSize = blockForWindowUpdate()
         }
+        writeBodyFrames(body, hasTrailer, maxFrameSize, firstByte: firstByteToWrite)
+    }
+
+    private func replayBufferedBody(body: InputStream): Unit {
+        if (let Some(bb) <- (body as HttpBufferedBody)) {
+            let cached = bb.bytes
+            var index = 0
+            while (index < cached.size) {
+                if (status == Closed || (engineConn?.quit ?? false)) {
+                    return
+                }
+                var chunkCap = min(Int64(engine.remoteSettings[SettingsMaxFrameSize.code]),
+                    remoteWindow.load())
+                if (chunkCap <= 0) {
+                    chunkCap = min(blockForWindowUpdate(),
+                        Int64(engine.remoteSettings[SettingsMaxFrameSize.code]))
+                    if (chunkCap <= 0) {
+                        continue
+                    }
+                }
+                let chunkLen = min(chunkCap, Int64(cached.size) - index)
+                engineConn?.writeBody(cached[index..index + chunkLen], false)
+                index += chunkLen
+            }
+        }
+    }
+
+    private func writeBodyFrames(body: InputStream, hasTrailer: Bool, frameSize: Int64,
+        firstByte!: ?UInt8 = None): Unit {
+        var maxFrameSize = frameSize
+        var firstByteToWrite = firstByte
         while (true) {
             if (status == Closed || (engineConn?.quit ?? false)) {
                 return
@@ -374,11 +417,15 @@ class ClientStream {
         }
         let req = request.getOrThrow()
         let isConnect = (req.method == "CONNECT" && status > 199 && status < 300)
+        // evaluated up front: a pure header check, but calling it inside the
+        // match pattern below would put a function call on the right side of
+        // an operator (G.EXP.03)
+        let websocket = isWebsocket()
         if (isConnect) {
             readTimer.cancel()
         }
         let body: InputStream = match {
-            case isConnect && !isWebsocket() => engineConn.getOrThrow()
+            case isConnect && !websocket => engineConn.getOrThrow()
             case req.method != "HEAD" && hasBody && !continuation => Http2ClientBodyProvider(engineConn.getOrThrow(),
                 isConnect)
             case _ => HttpEmptyBody.INSTANCE

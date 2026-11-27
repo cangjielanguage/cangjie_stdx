@@ -585,6 +585,12 @@ public class Client { // cjlint-ignore !G.ENU.01
         match (req._body) {
             case _: HttpRawBody => ()
             case _: HttpEmptyBody => ()
+            // never double-wrap: a repeated send of the same HttpRequest
+            // (the entry of the transparent h2 retry) must keep the buffered
+            // body with its already cached bytes, otherwise an empty outer
+            // wrapper would shadow the cached body and the replayed request
+            // would carry an empty body
+            case _: HttpBufferedBody => ()
             case _ => req._body = HttpBufferedBody(req._body)
         }
     }

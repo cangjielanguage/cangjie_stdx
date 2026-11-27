@@ -79,6 +79,10 @@ class HttpClient2 <: HttpClient {
     }
 
     public func request(req: HttpRequest): HttpResponse {
+        return requestImpl(req, retryOnDeadConn: true)
+    }
+
+    private func requestImpl(req: HttpRequest, retryOnDeadConn!: Bool): HttpResponse {
         // get engine, check engine status(rebuild if stream overflow or exception ocurred)
         if (req.url.scheme != "https") {
             throw HttpException("HTTP/2 requires HTTPS scheme.")
@@ -91,15 +95,45 @@ class HttpClient2 <: HttpClient {
             case false => ConnectMapKey(targetAddrPort, None<AddrPort>)
             case true => ConnectMapKey(targetAddrPort, proxyAddrPort)
         }
-        var httpEngine: HttpClientEngine2
+        let (httpEngine, engineReused) = selectEngine(connnectKey, isToProxy)
+        return executeRequest(req, httpEngine, engineReused, retryOnDeadConn: retryOnDeadConn)
+    }
+
+    // execute the request on the selected engine. a pooled engine may die
+    // silently (e.g. the server closed the idle connection, restarted, or the
+    // connection drifted). align with the H1 pool behavior: when the failure
+    // is caused by a dead connection and the method is idempotent, transparently
+    // retry once on a freshly created engine instead of failing the caller.
+    private func executeRequest(req: HttpRequest, httpEngine: HttpClientEngine2, engineReused: Bool,
+        retryOnDeadConn!: Bool): HttpResponse {
+        try {
+            return httpEngine.request(req)
+        } catch (e: Exception) {
+            if (retryOnDeadConn && engineReused && isIdempotentMethod(req.method)
+                && (httpEngine.quit.load() || httpEngine.conn.isClosed())) {
+                httpLogDebug(logger,
+                    "[HttpClient2#request] dead engine detected, reconnect and resend request")
+                // mark the engine dead so the engine selection below rebuilds it
+                httpEngine.shutdown()
+                return requestImpl(req, retryOnDeadConn: false)
+            }
+            throw e
+        }
+    }
+
+    // select the engine for the target, rebuilding it when it is dead, closing
+    // or has exhausted its stream ids. the returned flag tells whether the
+    // engine is reused from the engines map: only a pooled engine can have
+    // died silently on the server side
+    private func selectEngine(connnectKey: ConnectMapKey, isToProxy: Bool): (HttpClientEngine2, Bool) {
         synchronized(engineLock) {
-            httpEngine = match (engines.get(connnectKey)) {
+            var httpEngine = match (engines.get(connnectKey)) {
                 case Some(v) => v
                 case None =>
                     httpLogDebug(logger, "[HttpClient2#request] start engine to ${connnectKey}")
                     let engine = createEngine(connnectKey, isToProxy)
                     engines.add(connnectKey, engine)
-                    engine
+                    return (engine, false)
             }
             // clean closed connection
             if (let Some(v) <- closingEngines.get(connnectKey)) {
@@ -111,26 +145,34 @@ class HttpClient2 <: HttpClient {
             // if engine is closing, start a new engine
             if (httpEngine.quit.load()) {
                 httpLogDebug(logger, "[HttpClient2#request] restart engine to ${connnectKey}")
-                let newHttpEngine = createEngine(connnectKey, isToProxy)
-                engines.add(connnectKey, newHttpEngine)
                 // route the current request to the new engine instead of the
                 // dead one, which would fail with "Connection closed."
-                httpEngine = newHttpEngine
-            } else if (httpEngine.closing || httpEngine.lastStreamId.load() >= httpEngine.maxStreamId) {
+                return (rebuildEngine(connnectKey, isToProxy), false)
+            }
+            if (httpEngine.closing || httpEngine.lastStreamId.load() >= httpEngine.maxStreamId) {
                 httpLogDebug(logger, "[HttpClient2#request] restart engine to ${connnectKey}")
                 // keep most 2 connections to one server
                 if (closingEngines.contains(connnectKey)) {
                     closingEngines[connnectKey].close()
                 }
                 closingEngines.add(connnectKey, httpEngine)
-                let newHttpEngine = createEngine(connnectKey, isToProxy)
-                engines.add(connnectKey, newHttpEngine)
                 // the closing engine can not take new streams any more
-                httpEngine = newHttpEngine
+                return (rebuildEngine(connnectKey, isToProxy), false)
             }
+            return (httpEngine, true)
         }
+    }
 
-        return httpEngine.request(req)
+    // create a fresh engine for the key and register it, replacing the dead or
+    // closing one previously mapped there
+    private func rebuildEngine(connnectKey: ConnectMapKey, isToProxy: Bool): HttpClientEngine2 {
+        let newHttpEngine = createEngine(connnectKey, isToProxy)
+        engines.add(connnectKey, newHttpEngine)
+        return newHttpEngine
+    }
+
+    private func isIdempotentMethod(method: String): Bool {
+        return ["GET", "HEAD", "OPTIONS", "PUT", "DELETE", "TRACE"].contains(method.toAsciiUpper())
     }
 
     public func connect(req: HttpRequest): (HttpResponse, ?StreamingSocket) {
@@ -728,7 +770,9 @@ class HttpClientEngine2 {
         shutdown()
     }
 
-    private func shutdown(): Unit {
+    // package internal: HttpClient2 marks a pooled engine dead before
+    // rebuilding a new one when transparently retrying a request
+    func shutdown(): Unit {
         httpLogTrace(logger, "[HttpClientEngine2#shutdown] Shutdown.")
         quit.store(true)
         // close queue in case queue block at receive
