@@ -11,7 +11,7 @@ package stdx.net.http
 import std.net.*
 import std.io.*
 import std.collection.{ArrayList, HashMap}
-import std.sync.{Monitor, AtomicUInt32, AtomicInt64, AtomicBool, SyncCounter}
+import std.sync.{Monitor, AtomicUInt32, AtomicInt64, AtomicBool, AtomicUInt64, SyncCounter}
 import std.convert.Parsable
 import std.time.MonoTime
 import stdx.net.tls.common.TlsConnection
@@ -27,6 +27,13 @@ class Stream {
 
     var streamId: UInt32
     var status: Status = Idle
+
+    // incremented on every reset(): a Stream object may be reused for another stream
+    // after being purged, the generation lets other threads (e.g. the write thread,
+    // which took the reference under the mutex and runs postProcess outside of it)
+    // detect that the object now belongs to a different logical stream; atomic so
+    // that the reset-side write and the reader-side load are properly synchronized
+    let generation = AtomicUInt64(0)
 
     // if the stream is reset by peer
     let isRst = AtomicBool(false)
@@ -94,6 +101,7 @@ class Stream {
         this._server = server
         this.streamId = id
         this.status = Idle
+        this.generation.fetchAdd(1)
         this.waitContinuationToPurge = false
         this.dataBBQ.reset()
         this.localWindow.store(server.localSettings[SettingsInitialWindowSize.code])
@@ -529,7 +537,21 @@ class Stream {
         cancelAllTimers()
         dataBBQ.close()
 
-        let id = streamId
+        // capture the stream identity BEFORE purging: after purgeStream() the object
+        // may be taken from the pool and reset() for another logical stream (even on
+        // another connection), reading this.streamId / this.server afterwards would
+        // race with reset() and inject a RST_STREAM into the wrong stream or the
+        // wrong connection; the spawn closure below must use the captured values only
+        let id = streamId // cjlint-ignore !G.VAR.02 : captured before purgeStream reuses the object
+        let server = this.server // cjlint-ignore !G.VAR.02 : captured before purgeStream reuses the object
+
+        // purge right away instead of waiting for the RST_STREAM write-out (onRstWrite):
+        // the write thread takes stream references under the mutex and runs postProcess
+        // outside of it, a Stream object purged and reused in between would corrupt the
+        // new logical stream; after this purge the write thread sees the stream as
+        // purged and writes the queued RST_STREAM without touching the object again
+        purgeStream()
+
         spawn {
             if (slow) {
                 sleep(Duration.second * 5)
@@ -539,7 +561,7 @@ class Stream {
             if (!server.responseQueue.send(rstFrame, CONTROL_PRIORITY)) {
                 if (server.logger.enabled(LogLevel.DEBUG)) {
                     httpLogDebug(server.logger,
-                        "[Stream#close] stream ${streamId}: connection closed, write rst failed.")
+                        "[Stream#close] stream ${id}: connection closed, write rst failed.")
                 }
             }
         }
