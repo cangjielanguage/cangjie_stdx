@@ -950,8 +950,12 @@ internal class DporPopDriver {
                 let seg = data.segments[i]
                 let ev = DporSsEventView(pos: i, actor: seg.actor, // cjlint-ignore !G.VAR.02 single-use binding whose two-line constructor would make the consuming if-condition unreadable if inlined; the live range is already minimal
                     ordinal: seg.ordinal, histFp: histFps[i], keyNotes: seg.keyNotes)
+                // Update before inject (as in pushChild's line-7 check): the
+                // head's discard pass must not reach the expressions anchored
+                // at this event.
+                let res = dporSsProcessEvent(state, ev, sctx) // cjlint-ignore !G.VAR.02 consumed after the injection, which must stay between the update and the check
                 dporSsInject(effTask, seg, histFps[i], state)
-                if (dporSsProcessEvent(state, ev, sctx) == DporSsRes.Sleep && i >= effTask.checkFrom) {
+                if (res == DporSsRes.Sleep && i >= effTask.checkFrom) {
                     blockPos = i
                     break
                 }

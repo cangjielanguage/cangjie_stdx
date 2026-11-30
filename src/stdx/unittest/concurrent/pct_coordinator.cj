@@ -357,6 +357,17 @@ internal class PctCoordinator {
     }
 
     /**
+     * The scheduling policy this coordinator runs, read-only for the window's
+     * driver. The reference is final, so it may be fetched before the window
+     * (the DPOR driver narrows it first — see runDporWindowSingle); the
+     * scheduler's run data is engine-lock guarded: read it only after the
+     * window, on the driver thread.
+     */
+    internal func builtScheduler(): PctBaseScheduler {
+        sched
+    }
+
+    /**
      * Load a recorded schedule for replay. Returns 0 on success, -1 for an
      * empty schedule, -2 for schedules containing Resume events (deadlock
      * recovery depends on external wake timing and is not replayable),
@@ -820,7 +831,7 @@ internal class PctCoordinator {
             wake(wakeTarget)
         }
         table.park(me) // mediated park: gated until the owner's flip + a grant (the park owns its drain)
-        var firedNow = table.timerFiredOf(me)
+        let firedNow = table.timerFiredOf(me)
         if (firedNow) {
             table.setTimerFired(me, false)
         }
