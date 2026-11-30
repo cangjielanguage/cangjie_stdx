@@ -150,6 +150,16 @@ class HttpNormalBodyProvider <: SeekableInputStream & Resource {
     var readLen: Int64 = 0
     let conn: BufferedConn
     var eof = false
+    // Marks that read() has returned the connection to the engine's idle pool
+    // after the full body was consumed; close() must then leave it pooled.
+    // Contract: a body is single-consumer — the package docs state that the
+    // body does not support concurrent reads, and close() must not race with
+    // read() either; hence a plain Bool suffices for this flag.
+    var connReturned = false
+    // Set once close() is invoked on this body resource so isClosed() keeps
+    // reporting closed after close(), even when the connection was already
+    // returned to the idle pool and stays open there.
+    var resourceClosed = false
 
     HttpNormalBodyProvider(let providerConn: BodyProviderConn, let contentLength: Int64, let timer: HttpTimer) {
         if (contentLength == 0) {
@@ -187,6 +197,7 @@ class HttpNormalBodyProvider <: SeekableInputStream & Resource {
         if (readLen >= contentLength) {
             timer.cancel()
             providerConn.returnConn()
+            connReturned = true
             eof = true
         }
         return len
@@ -194,11 +205,24 @@ class HttpNormalBodyProvider <: SeekableInputStream & Resource {
 
     public func close(): Unit {
         timer.cancel()
+        resourceClosed = true
+        // read() already handed the connection back to the engine's idle pool
+        // for reuse; closing it here would kill a pooled keep-alive connection
+        // and leave a closed node pooled while connNum was already decremented.
+        if (connReturned) {
+            return
+        }
         providerConn.closeConn()
     }
 
     public func isClosed(): Bool {
-        providerConn.getBufferConn().isClosed()
+        // The HTTP/1.1 server engine manages the connection itself: its
+        // closeConn()/returnConn() are no-ops and the socket stays open
+        // after close(), so keep the pre-fix pure socket semantics there.
+        if (providerConn is HttpEngineConn1) {
+            return providerConn.getBufferConn().isClosed()
+        }
+        return resourceClosed || providerConn.getBufferConn().isClosed()
     }
 
     public func seek(_: SeekPosition): Int64 {
@@ -223,6 +247,16 @@ class HttpNormalBodyProvider <: SeekableInputStream & Resource {
  */
 class HttpChunkedBodyProvider <: InputStream & Resource {
     var eof: Bool = false
+    // Marks that getRemainSize() has returned the connection to the engine's
+    // idle pool after the last chunk; close() must then leave it pooled.
+    // Contract: a body is single-consumer — the package docs state that the
+    // body does not support concurrent reads, and close() must not race with
+    // read() either; hence a plain Bool suffices for this flag.
+    var connReturned = false
+    // Set once close() is invoked on this body resource so isClosed() keeps
+    // reporting closed after close(), even when the connection was already
+    // returned to the idle pool and stays open there.
+    var resourceClosed = false
     var contentLength = 0
     var remainChunkSize = 0
     var isLastChunk = false
@@ -286,11 +320,23 @@ class HttpChunkedBodyProvider <: InputStream & Resource {
 
     public func close(): Unit {
         timer.cancel()
+        resourceClosed = true
+        // The connection has already been returned to the engine's idle pool
+        // once the last chunk was consumed; do not close a pooled connection.
+        if (connReturned) {
+            return
+        }
         providerConn.closeConn()
     }
 
     public func isClosed(): Bool {
-        providerConn.getBufferConn().isClosed()
+        // The HTTP/1.1 server engine manages the connection itself: its
+        // closeConn()/returnConn() are no-ops and the socket stays open
+        // after close(), so keep the pre-fix pure socket semantics there.
+        if (providerConn is HttpEngineConn1) {
+            return providerConn.getBufferConn().isClosed()
+        }
+        return resourceClosed || providerConn.getBufferConn().isClosed()
     }
 
     private func getRemainSize(remainChunkSize: Int64): Int64 {
@@ -308,6 +354,7 @@ class HttpChunkedBodyProvider <: InputStream & Resource {
                 updateBodySize()
                 timer.cancel()
                 providerConn.returnConn()
+                connReturned = true
             }
             return chunkSize
         }

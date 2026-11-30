@@ -5408,7 +5408,9 @@ public func close(): Unit
 
 > **注意：**
 >
-> 如果使用者已读完 body，无需调用此接口再释放资源。
+> - 如果使用者已读完 body，无需调用此接口再释放资源。
+> - HTTP/1.1 下，body 读完时底层连接已归还到 Client 的连接池中，供同一 Client 的后续请求复用；此时再调用本接口不会关闭该连接，本响应 body 的 Resource 在调用本接口后 isClosed() 返回 true。
+> - 底层连接的生命周期由 Client 管理，同一连接可能被多个响应依次复用：已读完 body 的响应调用本接口不会关闭底层连接，因此不会改变共享过该连接的其他响应 body 的 Resource 的 isClosed() 返回值；若响应的 body 未读完，调用本接口会关闭底层连接，此后共享过该连接的其他响应 body 的 Resource 的 isClosed() 将返回 true；连接因其他原因真实关闭时（如 client.close()、空闲超时），效果相同。
 
 示例：
 
