@@ -1029,9 +1029,23 @@ public class Client { // cjlint-ignore !G.ENU.01
                 request._version = HTTP1_1
                 getOrCreateH1()
             case (HTTP2_0, true) | (UnknownProtocol("HTTP/1.1"), true) =>
-                httpLogDebug(logger, "[Client#getClient] Using HTTP/2 client")
-                request._version = HTTP2_0
-                getOrCreateH2()
+                // h2c is not supported: HTTP/2 is negotiated via ALPN, which only
+                // applies to TLS connections, so a cleartext target falls back to
+                // HTTP/1.1. The request version is a preference rather than a hard
+                // requirement, so the fallback is silent. Requests carrying the
+                // ':protocol' pseudo-header (extended CONNECT) have no HTTP/1.1
+                // form and keep using the HTTP/2 client, whose scheme check
+                // rejects cleartext targets.
+                let hasExtendedConnect = request.headers.getFirst(":protocol").isSome()
+                if (request.url.scheme != "https" && !hasExtendedConnect) {
+                    httpLogWarn(logger, "[Client#getClient] HTTP/2 requires HTTPS, using HTTP/1.1 client for cleartext target")
+                    request._version = HTTP1_1
+                    getOrCreateH1()
+                } else {
+                    httpLogDebug(logger, "[Client#getClient] Using HTTP/2 client")
+                    request._version = HTTP2_0
+                    getOrCreateH2()
+                }
             case (HTTP1_0, _) => throw HttpException("HTTP/1.0 request is not supported.")
             case _ => throw HttpException("Unknown protocol.")
         }
