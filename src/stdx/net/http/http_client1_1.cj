@@ -356,6 +356,22 @@ class HttpEngine1 {
             } else {
                 throw e
             }
+        } catch (e: HttpException) {
+            closeConnInUse(connNode)
+            // A connection taken from the pool may carry leftovers of the
+            // previous response (a faulty server or proxy writing past its
+            // body), so the status line reads as garbage. That says nothing about
+            // the request: drop the connection and replay once on a fresh one, as
+            // long as replaying cannot duplicate a side effect.
+            let canReplay = isFromPool && connNode.statusLineUnparseable &&
+                isIdempotentMethod(request.method) && request.bodySize == Some(0)
+            if (canReplay) {
+                httpLogDebug(logger,
+                    "[HttpEngine1#sendRequest] Client1_1 unparseable response on a reused connection, " +
+                    "reconnect and resend request")
+                return reconnectSendRequest(request, isToProxy, isToHttpsProxy)
+            }
+            throw e
         } catch (e: Exception) {
             closeConnInUse(connNode)
             throw e
@@ -825,6 +841,11 @@ class ConnNode <: BodyProviderConn {
     let _isWriteTimeout = AtomicBool(false)
 
     var isUpgraded = false
+    // Set when a status line read fails on a reused connection: the pooled entry
+    // was polluted by leftovers of the previous response, so the request can be
+    // replayed on a fresh connection. Any other failure describes the message
+    // the server actually sent and must reach the caller unchanged.
+    var statusLineUnparseable = false
 
     ConnNode(
         client: Client,
@@ -1201,7 +1222,16 @@ class ConnNode <: BodyProviderConn {
         // a recipient of such a bare CR must consider that element to be invalid.
         // see RFC 9112 2.2.
         let statusLine = readLine()
-        return parseAndCheckResponseLine(statusLine)
+        return try {
+            parseAndCheckResponseLine(statusLine)
+        } catch (e: HttpException) {
+            // Only a status line that does not parse on a reused connection
+            // indicates leftovers from the previous response; other parse
+            // failures (trailers, headers, status code) describe the message
+            // the server sent.
+            statusLineUnparseable = true
+            throw e
+        }
     }
 
     private func readHeaders(): HttpHeaders {

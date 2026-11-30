@@ -52,6 +52,13 @@ class ClientStream {
     var readTimer = HttpTimer.empty
     var writeTimer = HttpTimer.empty
     var timeout: ?HttpTimeoutException = None
+    // error code of the RST_STREAM that terminated this stream, surfaced to
+    // whoever is blocked reading the response instead of a bare "closed".
+    // resetCode keeps the peer's numeric code: known codes map onto resetError,
+    // while extension codes fall back to InternalError and would otherwise be
+    // reported as code 2 in the message.
+    var resetError: ?H2Error = None
+    var resetCode: ?UInt32 = None
 
     init(streamId: UInt32, engine: HttpClientEngine2) {
         this.streamId = streamId
@@ -494,6 +501,9 @@ class ClientStream {
     /* headers, response status, hasBody */
     private func decodeResponseHeader(): (HttpHeaders, UInt16, Bool) {
         httpLogDebug(logger, "[ClientStream#decodeResponseHeader] start decode headers")
+        // The response never started: keep the established "Stream closed."
+        // contract here even when the peer reset the stream, because callers
+        // (and the API documentation) rely on that message for this stage.
         let frame = match (inputQueue.dequeue().getOrThrow({=> HttpException("Stream closed.")}) as FieldsFrame) {
             case Some(v) => v
             case None => throw HttpException("Response header not found.")
@@ -744,6 +754,8 @@ class ClientStream {
         match (status) {
             case Idle => throw HttpConnectionException(ProtocolError, "Received rstStream frame on idle stream.")
             case _ =>
+                resetCode = frame.errorCode
+                resetError = codeOf(frame.errorCode)
                 status = Closed
                 writeTimer.cancel()
                 readTimer.cancel()
@@ -992,6 +1004,11 @@ class Http2ClientEngineConn <: StreamingSocket {
                         throw t
                     }
                     stream.readTimer.cancel()
+                    if (let Some(code) <- stream.resetError) {
+                        let wireCode = stream.resetCode ?? code.code
+                        throw HttpStreamException(code,
+                            "Stream '${stream.streamId}' was reset by the peer, error code: ${wireCode}.")
+                    }
                     throw HttpException("Failed to fetch data: connection or stream is closed.")
             }
             match (frame) {
@@ -1062,7 +1079,15 @@ class Http2ClientBodyProvider <: InputStream & WebSocketConn & Resource {
         if (readEnd) {
             return 0
         }
-        let len = conn.readBody(buf)
+        let len = try {
+            conn.readBody(buf)
+        } catch (e: HttpStreamException) {
+            // HttpStreamException is package-internal, while the response body
+            // was always surfaced to callers as a public HttpException: keep
+            // that contract so existing `catch (e: HttpException)` code still
+            // handles a stream reset in the middle of a body.
+            throw HttpException("Failed to fetch data: ${e.message}")
+        }
         readEnd = len == 0
         return len
     }
