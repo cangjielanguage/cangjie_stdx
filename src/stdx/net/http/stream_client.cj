@@ -516,6 +516,11 @@ class ClientStream {
                     status = Closed
                     engine.purgeStream(streamId)
                 }
+            // the stream was abandoned (user close, write timeout, send failure)
+            // while DATA frames were still pending in the connection output
+            // queue: discard them quietly, RST_STREAM has been sent and the
+            // peer ignores any further frames for this stream
+            case Closed => ()
             case _ => throw HttpConnectionException(ProtocolError, "Write data in '${status}' status.")
         }
     }
@@ -546,6 +551,12 @@ class ClientStream {
                 }
                 status = Closed
                 engine.purgeStream(streamId)
+            // the stream was abandoned (user close, write timeout, send failure)
+            // while headers/trailers were still pending in the connection output
+            // queue: discard them quietly, RST_STREAM has been sent (or nothing
+            // was ever announced to the peer) and the peer ignores further
+            // frames for this stream
+            case Closed => ()
             case _ => throw HttpConnectionException(ProtocolError,
                 "Headers frame can only be sent in 'Idle', 'Open', or 'HalfClosedRemote' states.")
         }
@@ -556,6 +567,9 @@ class ClientStream {
         status = Closed
         writeTimer.cancel()
         readTimer.cancel()
+        // any frame enqueued between the abandon (close) and the input queue
+        // close is stranded; re-credit the connection window for its data
+        creditUnconsumedData()
         engine.purgeStream(streamId)
         closeConn()
     }
@@ -593,11 +607,36 @@ class ClientStream {
                 "Received data when remote closed.")
             case _ => throw HttpConnectionException(ProtocolError, "Received data in state '${status}'.")
         }
-        if (localWindow.load() < 5 * 1024 * 1024) {
-            sendWindowUpdate(5 * 1024 * 1024)
+        if (frame.payloadLen > 0) {
+            // NOTE: the stream window is re-credited only when the user consumes the
+            // data (see onDataConsumed), never on arrival. Re-crediting on arrival
+            // lets a malicious peer grow the buffered data unboundedly when the user
+            // never reads the body.
+            localWindow.fetchSub(frame.payloadLen)
         }
-        localWindow.fetchSub(frame.payloadLen)
-        inputQueue.enqueue(frame)
+        if (frame.payloadLen == 0 && !frame.streamEnd) {
+            // zero-length DATA without END_STREAM carries no data and consumes no
+            // flow-control credit; enqueueing it into the unbounded inputQueue would
+            // allow unbounded memory growth through empty frames. Drop it here.
+            return
+        }
+        if (!inputQueue.enqueue(frame)) {
+            // the stream is already closed and the frame will never be consumed,
+            // re-credit the connection window so the peer can still send data
+            engine.onConnDataConsumed(frame.payloadLen)
+        }
+    }
+
+    /*
+     * re-credit the stream window and the connection window when a DATA frame
+     * has been consumed (dequeued by the user), see readBody/read of Http2ClientEngineConn
+     */
+    func onDataConsumed(payloadLen: UInt32): Unit {
+        if (payloadLen == 0) {
+            return
+        }
+        sendWindowUpdate(payloadLen)
+        engine.onConnDataConsumed(payloadLen)
     }
 
     private func sendWindowUpdate(increment: UInt32): Unit {
@@ -661,6 +700,12 @@ class ClientStream {
                 status = Closed
                 writeTimer.cancel()
                 readTimer.cancel()
+                // NOTE: do NOT drain the input queue here. A peer reset does not
+                // always mean the response is unwanted: e.g. the server sends
+                // RST_STREAM(NO_ERROR) after an early response while the request
+                // body is still in flight, and the buffered response headers
+                // must stay readable. Buffered DATA frames are re-credited when
+                // the user consumes them, or drained by a later user close().
                 engine.purgeStream(frame.streamId)
                 closeConn()
         }
@@ -695,9 +740,38 @@ class ClientStream {
 
     /**************************************** closing  ****************************************/
     func close(code: H2Error) {
+        // close the input queue first: enqueue attempts after this point fail
+        // and are re-credited by the enqueue site in onDataRead; frames already
+        // enqueued are drained by creditUnconsumedData below
+        closeConn()
+        // buffered DATA frames will never be consumed by the user anymore,
+        // re-credit the connection window (dequeue also works after close)
+        creditUnconsumedData()
+        // NOTE: do NOT set status to Closed here. The write thread relies on
+        // the status to decide whether a RST for a stream that has never been
+        // announced to the peer must be swallowed (see parseFrame): this close
+        // may run before any frame of this stream reached the write thread,
+        // and swallowing that RST is what advances lastSendId so that queued
+        // headers of subsequent streams are not held back by the cache map.
+        // The status is set to Closed by onRstWrite when the write thread
+        // processes the RST; frames arriving in between are rejected by the
+        // input queue close (enqueue failure) instead of the state machine.
         // shutdown all thread, change status
         outputQueue.send(RstStreamFrame(streamId, code.code), CONTROL_PRIORITY)
-        closeConn()
+    }
+
+    /*
+     * re-credit the connection window for DATA frames which are still buffered in
+     * the inputQueue and will never be consumed by the user; must only be called
+     * when the stream is abandoned/reset, never on normal completion (the user
+     * may still read the buffered body afterwards)
+     */
+    private func creditUnconsumedData(): Unit {
+        while (let Some(frame) <- inputQueue.tryDequeue()) {
+            if (let Some(df) <- (frame as DataFrame)) {
+                engine.onConnDataConsumed(df.payloadLen)
+            }
+        }
     }
 
     func closeConn() {
@@ -769,6 +843,9 @@ class Http2ClientEngineConn <: StreamingSocket {
         match (frame) {
             case Some(v) => match (v) {
                 case f: DataFrame =>
+                    // the data left the buffering queue, re-credit the flow control
+                    // windows so the peer can keep sending on this connection
+                    stream.onDataConsumed(f.payloadLen)
                     // not enough
                     return if (f.data.size <= buf.size) {
                     f.data.copyTo(buf, 0, 0, f.data.size)
@@ -835,6 +912,21 @@ class Http2ClientEngineConn <: StreamingSocket {
         }
     }
 
+    /**
+     * Read the response body into buf, re-crediting the flow-control windows
+     * as the data leaves the buffering queue, so the peer can keep sending on
+     * this connection. Trailer fields are decoded after the body end.
+     *
+     * @param buf the buffer to read data into, must not be empty.
+     * @return the number of bytes read; 0 when the body (and trailers) is
+     * exhausted.
+     *
+     * @throws HttpException, if buf is empty, or the connection or stream is
+     * closed while fetching data.
+     * @throws HttpTimeoutException, if the read timeout expired.
+     * @throws HttpStreamException, if an unexpected frame is received on the
+     * stream.
+     */
     func readBody(buf: Array<UInt8>): Int64 {
         if (buf.size == 0) {
             throw HttpException("Invalid argument 'buf': size is 0.")
@@ -845,40 +937,48 @@ class Http2ClientEngineConn <: StreamingSocket {
         if (remaining.remainLength > 0) {
             return remaining.read(buf)
         }
-        let frame = match (inputQueue.dequeue()) {
-            case Some(v) => v
-            case None =>
-                if (let Some(t) <- stream.timeout) {
-                    throw t
-                }
-                stream.readTimer.cancel()
-                throw HttpException("Failed to fetch data: connection or stream is closed.")
-        }
-        match (frame) {
-            case f: DataFrame =>
-                bodyReadEnd = f.streamEnd
-                let copyLen = min(buf.size, f.size)
-                // receive empty data frame but stream not end, there must be trailer
-                if (copyLen == 0) {
-                    if (!f.streamEnd) {
-                        return readBody(buf)
-                    } else {
-                        return 0
+        while (true) {
+            let frame = match (inputQueue.dequeue()) {
+                case Some(v) => v
+                case None =>
+                    if (let Some(t) <- stream.timeout) {
+                        throw t
                     }
-                }
-                f.data.copyTo(buf, 0, 0, copyLen)
-                if (f.size > copyLen) {
-                    remaining.write(f.data[copyLen..])
-                }
-                return copyLen
-            case f: FieldsFrame =>
-                // read and decode trailer after read body end
-                // if no body but have trailer, must call body.read to get trailer
-                bodyReadEnd = true
-                stream.decodeTrailer(f.fields)
-                return 0
-            case _ => throw HttpStreamException(ProtocolError, "Unexpected frame: '${frame}'.")
+                    stream.readTimer.cancel()
+                    throw HttpException("Failed to fetch data: connection or stream is closed.")
+            }
+            match (frame) {
+                case f: DataFrame =>
+                    // the data left the buffering queue, re-credit the flow control
+                    // windows so the peer can keep sending on this connection
+                    stream.onDataConsumed(f.payloadLen)
+                    bodyReadEnd = f.streamEnd
+                    let copyLen = min(buf.size, f.size)
+                    // receive empty data frame but stream not end, there must be trailer
+                    if (copyLen == 0) {
+                        if (!f.streamEnd) {
+                            // loop instead of recursing, a long run of empty
+                            // frames must not build up call stack frames
+                            continue
+                        } else {
+                            return 0
+                        }
+                    }
+                    f.data.copyTo(buf, 0, 0, copyLen)
+                    if (f.size > copyLen) {
+                        remaining.write(f.data[copyLen..])
+                    }
+                    return copyLen
+                case f: FieldsFrame =>
+                    // read and decode trailer after read body end
+                    // if no body but have trailer, must call body.read to get trailer
+                    bodyReadEnd = true
+                    stream.decodeTrailer(f.fields)
+                    return 0
+                case _ => throw HttpStreamException(ProtocolError, "Unexpected frame: '${frame}'.")
+            }
         }
+        return 0 // unreachable, the loop above only exits via return/throw
     }
 
     public func close(): Unit {
@@ -953,8 +1053,13 @@ class Http2ClientBodyProvider <: InputStream & WebSocketConn & Resource {
         if (conn.quit) {
             return
         }
-        conn.writeWebSocketReset()
-        conn.close()
+        // route through ClientStream.close instead of only closing the input queue:
+        // the buffered-but-unread DATA frames are drained and the connection-level
+        // flow-control window is re-credited (creditUnconsumedData), and the
+        // RST_STREAM is actually delivered. The previous path left the connection
+        // window permanently exhausted after an unread response, blocking later
+        // requests multiplexed on the same connection (compatibility regression)
+        conn.stream.close(Cancel)
     }
 
     public func isClosed(): Bool {

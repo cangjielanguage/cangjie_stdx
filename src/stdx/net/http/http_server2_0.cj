@@ -347,6 +347,20 @@ class HttpServer2 <: ProtocolService {
             case _ => None
         }
 
+        // wire envelope: check the first frame before any buffering or decoding;
+        // a single oversized HEADERS frame (when the advertised
+        // SETTINGS_MAX_FRAME_SIZE exceeds the envelope) must be rejected as
+        // well. See readContinuationFieldBlocks and RFC 9113, sections
+        // 10.5/10.5.1.
+        let blockLimit = min(decoder.maxHeaderListSize * MAX_HEADER_BLOCK_WIRE_FACTOR,
+            MAX_HEADER_BLOCK_WIRE_CAP)
+        if (blockLimit > 0 && Int64(hf.fieldBlock.size) > blockLimit) {
+            // release the payload before leaving
+            hf.recyclePayload(arrayPool)
+            throw HttpConnectionException(EnhanceYourCalm,
+                "Accumulated header block size '${hf.fieldBlock.size}' exceeds maximum header list size '${blockLimit}'.")
+        }
+
         let fieldsList = if (hf.headerEnd) {
             // fast path, only HeadersFrame
             if (logger.enabled(LogLevel.TRACE)) {
@@ -355,27 +369,7 @@ class HttpServer2 <: ProtocolService {
             decodeFields(decoder, hf.fieldBlock)
         } else {
             // slow path, HeadersFrame + ContinuationFrames
-            let cfs = ArrayList<Frame>(1)
-            let fieldsBlocks = ArrayList<UInt8>()
-            fieldsBlocks.add(all: hf.fieldBlock)
-            var headerEnd = false
-            while (!headerEnd) {
-                let cf = Frame.read(conn, arrayPool: arrayPool).getOrThrow({
-                    => HttpConnectionException(ProtocolError, "Expected CONTINUATION frame.")
-                }) as ContinuationFrame ?? throw HttpConnectionException(ProtocolError, // cjlint-ignore !G.EXP.03
-                    "Expected CONTINUATION frame.")
-                if (cf.streamId != streamId) {
-                    throw HttpConnectionException(ProtocolError,
-                        "Unexpected CONTINUATION frame on stream '${streamId}'.")
-                }
-                cfs.add(cf)
-                fieldsBlocks.add(all: cf.fieldBlock)
-                headerEnd = cf.headerEnd
-            }
-            for (cf in cfs) {
-                cf.recyclePayload(arrayPool)
-            }
-            decodeFields(decoder, fieldsBlocks)
+            decodeFields(decoder, readContinuationFieldBlocks(hf, streamId, blockLimit))
         }
         // make sure payload has no slice
         hf.recyclePayload(arrayPool)
@@ -383,6 +377,78 @@ class HttpServer2 <: ProtocolService {
         if (let Some(stream) <- streamOp) {
             let fieldsFrame = FieldsFrame(streamId, fieldsList, last: hf.streamEnd)
             preProcessStreamFrame(fieldsFrame, stream)
+        }
+    }
+
+    /**
+     * Slow path of readAndProcessFields: read the CONTINUATION frames of an
+     * open field block, enforce the wire envelope on every frame and return
+     * the concatenated field block bytes.
+     *
+     * The first HEADERS frame has already been checked by the caller; an
+     * adversary can still keep the header block open (never set END_HEADERS)
+     * to grow memory unboundedly before any validation happens, so the
+     * accumulated size is re-checked on every CONTINUATION frame.
+     * NOTE: maxHeaderListSize bounds the decoded header list size
+     * (RFC 9113, section 6.5.2); the wire envelope above it covers the
+     * HPACK Huffman expansion (see MAX_HEADER_BLOCK_WIRE_FACTOR). The
+     * authoritative decoded-size check still happens in Decoder.decode.
+     * See also RFC 9113, sections 10.5 and 10.5.1 (Limits on Field Block
+     * Size); closing the connection releases the block from further
+     * processing.
+     *
+     * @param hf the first HEADERS frame of the field block.
+     * @param streamId the stream the field block belongs to.
+     * @param blockLimit the wire envelope of one field block, in bytes.
+     * @return the concatenated payload of the HEADERS frame and all
+     * CONTINUATION frames.
+     *
+     * @throws HttpConnectionException, if the accumulated block exceeds the
+     * wire envelope (ENHANCE_YOUR_CALM), the CONTINUATION sequence is missing
+     * or a CONTINUATION frame arrives on an unexpected stream (ProtocolError).
+     */
+    private func readContinuationFieldBlocks(hf: HeadersFrame, streamId: UInt32,
+        blockLimit: Int64): ArrayList<UInt8> {
+        var blockBytes = Int64(hf.fieldBlock.size)
+        let cfs = ArrayList<Frame>(1)
+        let fieldsBlocks = ArrayList<UInt8>()
+        fieldsBlocks.add(all: hf.fieldBlock)
+        var headerEnd = false
+        while (!headerEnd) {
+            let cf = Frame.read(conn, arrayPool: arrayPool).getOrThrow({
+                => HttpConnectionException(ProtocolError, "Expected CONTINUATION frame.")
+            }) as ContinuationFrame ?? throw HttpConnectionException(ProtocolError, // cjlint-ignore !G.EXP.03
+                "Expected CONTINUATION frame.")
+            if (cf.streamId != streamId) {
+                recycleFieldBlockPayloads(hf, cfs)
+                throw HttpConnectionException(ProtocolError,
+                    "Unexpected CONTINUATION frame on stream '${streamId}'.")
+            }
+            blockBytes += Int64(cf.fieldBlock.size)
+            if (blockLimit > 0 && blockBytes > blockLimit) {
+                recycleFieldBlockPayloads(hf, cfs, cf: cf)
+                throw HttpConnectionException(EnhanceYourCalm,
+                    "Accumulated header block size '${blockBytes}' exceeds maximum header list size '${blockLimit}'.")
+            }
+            cfs.add(cf)
+            fieldsBlocks.add(all: cf.fieldBlock)
+            headerEnd = cf.headerEnd
+        }
+        for (f in cfs) {
+            f.recyclePayload(arrayPool)
+        }
+        return fieldsBlocks
+    }
+
+    // release the payloads read so far before leaving on an error path
+    private func recycleFieldBlockPayloads(hf: HeadersFrame, cfs: ArrayList<Frame>,
+        cf!: ?Frame = None): Unit {
+        hf.recyclePayload(arrayPool)
+        for (f in cfs) {
+            f.recyclePayload(arrayPool)
+        }
+        if (let Some(v) <- cf) {
+            v.recyclePayload(arrayPool)
         }
     }
 
@@ -938,6 +1004,22 @@ class HttpServer2 <: ProtocolService {
     private func onPriorityUpdateRead(frame: PriorityUpdateFrame): Unit {
         let (streamOp, isPurged) = getStream(frame.prioritizedId)
         if (streamOp.isNone() && !isPurged) {
+            // do not create idle streams when the number of active client streams
+            // already reaches the configured limit. Otherwise an adversary can flood
+            // PRIORITY_UPDATE frames with never-seen stream ids without reading, and
+            // grow the streams map (and the RST write backlog) unboundedly.
+            if (activeClientStreamNum.load() >= localSettings[SettingsMaxConcurrentStreams.code]) {
+                if (logger.enabled(LogLevel.DEBUG)) {
+                    httpLogDebug(logger,
+                        "[HttpServer2#onPriorityUpdateRead] ignore PRIORITY_UPDATE on stream '${frame.prioritizedId}', num of active client streams has reached SettingsMaxConcurrentStreams.")
+                }
+                return
+            }
+            // keep startReadTimer disabled here: starting the read timers on a stream
+            // that only received PRIORITY_UPDATE would fire readHeaderTimeout/readTimeout
+            // before the actual HEADERS arrive and reset requests that older versions
+            // processed. The SettingsMaxConcurrentStreams check above already bounds the
+            // memory of such idle streams (MC-6 mechanism)
             if (let Some(stream) <- createClientStream(frame.prioritizedId, startReadTimer: false)) {
                 stream.queuePriority = MAX_URGENCY - parsePriority(frame.fieldValue)
             }
