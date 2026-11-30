@@ -1387,7 +1387,7 @@ public static func client(
 ): TlsSocket
 ```
 
-功能：根据传入的 StreamingSocket 实例创建指定地址的客户端 TLS 套接字，该套接字可用于客户端 TLS 握手及会话。
+功能：根据传入的 StreamingSocket 实例创建指定地址的客户端 TLS 套接字，该套接字可用于客户端 TLS 握手及会话。连接目标的主机名应通过 [clientConfig](tls_package_structs.md#struct-tlsclientconfig) 的 [serverName](tls_package_structs.md#prop-servername) 提供，用于 SNI 及证书主机名校验；未提供时不进行证书主机名校验（`verifyMode` 为 `TrustAll` 或 `CustomVerify` 时亦不执行该校验）。
 
 参数：
 

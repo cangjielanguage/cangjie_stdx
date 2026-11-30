@@ -490,7 +490,7 @@ public static func client(
 ): TlsSocket
 ```
 
-Function: Creates a client TLS socket for the specified address based on the provided StreamingSocket instance, which can be used for client TLS handshake and session.
+Function: Creates a client TLS socket for the specified address based on the provided StreamingSocket instance, which can be used for client TLS handshake and session. The peer host name should be provided via [serverName](tls_package_structs.md#prop-servername) of [clientConfig](tls_package_structs.md#struct-tlsclientconfig) for SNI and certificate hostname verification; without it, no certificate hostname verification is performed (the verification is also skipped when `verifyMode` is `TrustAll` or `CustomVerify`).
 
 Parameters:
 
