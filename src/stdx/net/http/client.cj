@@ -594,7 +594,7 @@ public class Client { // cjlint-ignore !G.ENU.01
             httpLogDebug(logger, "[Client#doRequest] start send request")
             let client = getClient(req)
             if (logger.enabled(LogLevel.DEBUG)) {
-                httpLogDebug(logger, "[Client#doRequest] send request: \n${req}")
+                httpLogDebug(logger, "[Client#doRequest] send request: \n${requestForLog(req)}")
             }
             return client.request(req)
         } catch (e: NegotiateException) {

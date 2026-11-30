@@ -293,6 +293,12 @@ class ClientStream {
             if (H2_EXCLUDE_HEADERS.contains(k.toString())) {
                 continue
             }
+            // the h2 connection goes through a CONNECT tunnel, so the
+            // request targets the origin server directly: proxy credentials
+            // must not be forwarded (RFC 9110 11.7.1)
+            if (engine.isToProxy && k == Str("proxy-authorization")) {
+                continue
+            }
             // we don't send content-length header
             if (k == Str("content-length") || k.startWith(b':')) {
                 continue

@@ -322,6 +322,48 @@ func parseProxyAuth(url: URL): ?String {
     return auth
 }
 
+func resolveProxyAuth(request: HttpRequest, proxy: String): String {
+    if (let Some(auth) <- parseProxyAuth(URL.parse(proxy))) {
+        return auth
+    }
+    return request.headers.getFirst("Proxy-Authorization") ?? ""
+}
+
+// serialize a request for debug logging with sensitive credential fields
+// masked, so that logs never contain caller-provided authentication values.
+// the output structure matches HttpRequest.toString, only the values of
+// sensitive header fields are replaced by "****"
+func requestForLog(req: HttpRequest): String {
+    let sensitiveLogHeaders: Array<String> = ["authorization", "proxy-authorization", "cookie"]
+    let str = StringBuilder()
+    if (req.method == "CONNECT") {
+        let host = req.url.hostName
+        let port = req.url.port
+        if (!port.isEmpty()) {
+            str.append("${req.method} ${host}:${port} ${req.version.toString()}")
+        } else {
+            str.append("${req.method} ${host} ${req.version.toString()}")
+        }
+    } else {
+        str.append("${req.method} ${req.url.path} ${req.version.toString()}")
+    }
+    str.append("\r\n")
+    let headersForLog = req.headers.clone()
+    for (name in sensitiveLogHeaders) {
+        if (headersForLog.getFirst(name).isSome()) {
+            headersForLog.set(name, "****")
+        }
+    }
+    str.append(headersForLog.toString())
+    match (req.bodySize) {
+        case Some(0) => ()
+        case Some(s) => str.append("body size: ${s}\r\n")
+        case None => str.append("unknown body size\r\n")
+    }
+    str.append(req._trailers?.toString() ?? "")
+    return str.toString()
+}
+
 /*
  * Prepare a TLS client config for a handshake that targets `hostName`.
  *
