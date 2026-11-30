@@ -9,31 +9,21 @@
 package stdx.unittest.concurrent
 
 /**
- * Type-erased bridge for comparing the results of concurrent operations.
+ * Type-erased bridge for comparing the results of concurrent operations:
+ * the validator works with `Any`-typed state and compares values of
+ * compile-time-unknown type through the single `eq(other: Any)` entry
+ * point.
  *
- * Operations in a scenario produce values of different types (`Int64`, `Bool`,
- * `?Int64`, ...) that must be compared against the result of the sequentially
- * re-executed operation to detect consistency violations. Because the validator
- * works with type-erased state (`Any`), it cannot directly compare two values of
- * compile-time-unknown type. `EquatableObj` provides a single `eq(other: Any): Bool`
- * entry point that each concrete carrier type implements to perform the actual
- * comparison.
- *
- * Declared as an `abstract class` (rather than an `interface`) so that it
- * satisfies the `T <: Object` constraint of `AtomicOptionReference`, which is
- * used for the lock-free memoisation cache in `PermutationNode`. Cangjie does
- * not allow interfaces to inherit classes (interfaces can only inherit
- * interfaces), so an interface cannot be made `<: Object` directly.
+ * An `abstract class`, not an `interface`: the `AtomicOptionReference`
+ * memoisation cache in `PermutationNode` needs `T <: Object`, which an
+ * interface cannot be.
  */
 public abstract class EquatableObj <: ToString {
 
     /**
-     * Return `true` if `other` carries a value equal to this instance's value.
-     *
-     * Implementations should return `false` (rather than throw) when `other`
-     * is of an incompatible carrier type. Exceptions thrown by the underlying
-     * value are compared by message, so a thrown exception is one valid
-     * sequential outcome.
+     * Return `true` if `other` carries a value equal to this one's. Return
+     * `false`, rather than throw, when `other` has an incompatible carrier
+     * type.
      *
      * @param other the right-hand operand, passed as `Any`
      * @return `true` if the two carried values are considered equal
@@ -42,19 +32,11 @@ public abstract class EquatableObj <: ToString {
 }
 
 /**
- * Wrap a closure into an `EquatableObj` for type-erased comparison.
- *
- * The closure `f` is invoked exactly once. If it returns normally, the result
- * (which must satisfy `T <: Equatable<T>`) is wrapped in an `EqProxy<T>` whose
- * `eq` compares values with `==`. If `f` throws an `Exception`, the exception
- * is captured and wrapped in an `EqProxy<Exception>` whose `eq` compares
- * exceptions by `message`. Therefore a thrown exception is treated as one
- * possible sequential outcome rather than as a harness crash.
- *
- * Used both by the `actor` / `operation` factory helpers (to capture the
- * result of each operation lambda) and by user-supplied `sequentialSpec`
- * reference implementations (to produce the sequentially re-executed result
- * that the validator compares against the observed one).
+ * Invoke `f` once and wrap its outcome in an `EqProxy` for type-erased
+ * comparison: a returned `T` is compared with `==`, a thrown `Exception`
+ * by `message`, so an exception is one possible sequential outcome, not a
+ * harness crash. Used by the `actor`/`operation` factories and by
+ * `sequentialSpec` bodies.
  *
  * @param f closure whose result is `Equatable<T>` or which throws
  * @return a type-erased `EquatableObj` carrying either the result or the

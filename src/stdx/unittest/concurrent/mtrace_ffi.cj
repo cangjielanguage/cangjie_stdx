@@ -11,11 +11,10 @@ package stdx.unittest.concurrent
 import std.collection.ArrayList
 
 /**
- * mtrace (memory-access tracing) reader API — inert stubs. The mtrace
- * runtime does not exist: these always report not-initialized /
- * recording-off / empty buffers / nothing drainable or symbolizable, so
- * the engine-side consumers (dpor_trace.cj, dpor_race_pair.cj) run
- * permanently in their "no mtrace runtime" mode and never report races.
+ * mtrace (memory-access tracing) reader API — inert stubs: the mtrace
+ * runtime does not exist, so every function below returns false, 0, an
+ * empty string or array, or does nothing. The consumers (dpor_trace.cj,
+ * dpor_race_pair.cj) therefore never report races.
  */
 
 /** Event kinds (must match MtraceKind in MtraceEvent.h). */
@@ -32,16 +31,14 @@ internal class MtraceKind {
 }
 
 /**
- * A recorded memory-access event (32 bytes, C-compatible layout).
- * Field reuse by kind (see MtraceEvent.h):
- *   READ/WRITE/RANGE_READ/RANGE_WRITE/ALLOC: pc = access/alloc site, addr = accessed/allocated address, size = bytes
- *   MOVE:   pc = destination (to), addr = source (from), size = bytes
- *   SPAWN:  pc = caller pc, addr = child mtrace tid
- *   GC_BEGIN/GC_END: pc = 0, addr = 0
- * fs carries the start pc of the function containing the access site for
- * READ/WRITE/RANGE_* events (0 otherwise): together with pc it is the
- * input [[symbolizePc]] uses to map the access back to a source
- * location.
+ * A recorded memory-access event (32 bytes, C-compatible layout). Field
+ * meaning by kind (see MtraceEvent.h):
+ *   READ/WRITE/RANGE_READ/RANGE_WRITE/ALLOC: pc = access or alloc site,
+ *     addr = accessed or allocated address, size = bytes;
+ *   MOVE: pc = destination (to), addr = source (from), size = bytes;
+ *   SPAWN: pc = caller pc, addr = child mtrace tid;
+ *   GC_BEGIN/GC_END: pc = 0, addr = 0. `fs`: start pc of the function
+ *     containing the access site (0 for the other kinds).
  */
 @C
 internal struct MtraceEvent {
@@ -95,11 +92,9 @@ func cjMtraceSymbolizePc(ip: UInt64, fs: UInt64, buf: CPointer<UInt8>, bufLen: U
 }
 
 /**
- * Best-effort source location of a recorded access site — "in <function> at
- * <file>[:<line>]" with whichever parts resolve (`fs` is the event's
- * recorded containing-function start pc). Inert stub: nothing ever
- * resolves, so this always returns the empty string; callers fall back to
- * the raw pc.
+ * Best-effort "in <function> at <file>[:<line>]" for the access site at
+ * `ip` in the function starting at `fs`, with whichever parts resolve;
+ * the empty string when none does, so callers fall back to the raw pc.
  */
 internal func symbolizePc(ip: UInt64, fs: UInt64): String {
     unsafe {
@@ -115,29 +110,20 @@ internal func symbolizePc(ip: UInt64, fs: UInt64): String {
     }
 }
 
-/**
- * Whether the mtrace sink has been initialized (main cjthread attached).
- * Inert stub: always returns false.
- */
+/** Whether the mtrace sink is initialized (main cjthread attached). */
 internal func isInitialized(): Bool {
     unsafe { return cjMtraceIsInitialized() }
 }
 
-/**
- * Enable or disable recording. Inert stub: no recording exists, so the
- * request is ignored.
- */
+/** Enable or disable recording. */
 internal func setEnabled(enabled: Bool): Unit {
     unsafe { cjMtraceSetEnabled(enabled) }
 }
 
 /**
- * Per-thread recording suppression (depth-counted; pair with
- * [[suppressEnd]] in a try/finally). The model checker brackets its own
- * framework code (scheduler, coordinator, window driver) so that only
- * actor-operation accesses land in the buffers — the recorded stream of a
- * segment is then exactly the memory traffic of the user code that ran
- * inside it. Inert stub: always a no-op.
+ * Per-thread recording suppression, depth-counted; pair with
+ * [[suppressEnd]] in a try/finally. The model checker brackets its own
+ * framework code with it so that only user-code accesses are recorded.
  */
 internal func suppressBegin(): Unit {
     unsafe { cjMtraceSuppressBegin() }
@@ -148,34 +134,27 @@ internal func suppressEnd(): Unit {
     unsafe { cjMtraceSuppressEnd() }
 }
 
-/** The current green thread's mtrace tid. Inert stub: always 0. */
+/** The current green thread's mtrace tid. */
 internal func threadId(): UInt32 {
     unsafe { return cjMtraceThreadId() }
 }
 
-/** Number of sealed-but-undrained events in the current thread's buffer.
- * Inert stub: always 0. */
+/** Number of sealed-but-undrained events in the current thread's buffer. */
 internal func ownSealedCount(): UInt64 {
     unsafe { return cjMtraceOwnSealedCount() }
 }
 
-/** Total dropped events (overflow / over-cap) across all threads + GC
- * stream. Inert stub: always 0. */
+/** Total dropped events (overflow or over-cap), all threads + GC stream. */
 internal func droppedCount(): UInt64 {
     unsafe { return cjMtraceDroppedCount() }
 }
 
-/** Reset all buffers (between test iterations). Inert stub: there are
- * no buffers to reset. */
+/** Reset all buffers (between test iterations). */
 internal func resetAll(): Unit {
     unsafe { cjMtraceResetAll() }
 }
 
-/**
- * Drain up to [[ownSealedCount]] events from the current thread's buffer into a
- * new Array, in time order (oldest first). The drained chunks are recycled.
- * Inert stub: always returns an empty array.
- */
+/** Drain up to [[ownSealedCount]] events of this thread, oldest first. */
 internal func drainOwn(): Array<MtraceEvent> {
     unsafe {
         let count = cjMtraceOwnSealedCount()
@@ -193,10 +172,7 @@ internal func drainOwn(): Array<MtraceEvent> {
     }
 }
 
-/**
- * Drain up to maxCount events from the global GC stream (MOVE / GC_BEGIN / GC_END).
- * Inert stub: always returns an empty array.
- */
+/** Drain up to 1024 MOVE / GC_BEGIN / GC_END events from the GC stream. */
 internal func drainGc(): Array<MtraceEvent> {
     unsafe {
         let maxCount = UInt64(1024)

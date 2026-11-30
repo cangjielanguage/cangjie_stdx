@@ -22,21 +22,10 @@ protected class MismatchInfo {
 
 /**
  * Per-iteration verdict of the consistency validator: was the recorded
- * concurrent history of this iteration consistent under the chosen
- * `ConsistencyModel`, and if not, why.
- *
- * A `ConsistencyValidationResult` is produced by `ConsistencyValidator.validate`
- * (invoked once per iteration from the scenario runner). It exposes:
- * - whether a valid linearization was found (`isConsistent`);
- * - the renderers `report()` (one-line verdict, embedding the validation
- *   statistics for profiling) and `getMismatchDetails()` (the per-actor
- *   mismatch table derived from the deepest dead-end prefix and the
- *   per-branch mismatches, with `✓` / `≠` / `✗` markers and `-------`
- *   barriers).
- *
- * The verdict inputs (the model, the matching permutation, the recorded
- * exception) and the mismatch internals are class-private: they surface
- * only through the renderers.
+ * concurrent history consistent under the chosen `ConsistencyModel`, and
+ * if not, why. Produced by `ConsistencyValidator.validate`; the verdict
+ * inputs and mismatch internals are private and surface only through
+ * `isConsistent`, `report()` and `getMismatchDetails()`.
  */
 public class ConsistencyValidationResult {
     protected ConsistencyValidationResult(
@@ -53,10 +42,9 @@ public class ConsistencyValidationResult {
         protected let history!: ConcurrentHistory,
         protected let partialOrder!: PartialOrder,
         /**
-         * Exception that prevented validation from running, if any (e.g. the
-         * `Serializability` `n > 10` guard returns an `IllegalArgumentException`
-         * rather than throwing, so a misconfigured scenario does not abort the
-         * test runner). `None` for normal validation outcomes.
+         * Exception that prevented validation from running (e.g. the
+         * `Serializability` `n > 10` guard); returned, not thrown, so that a
+         * misconfigured scenario does not abort the test runner. Else `None`.
          */
         private let exception!: ?Exception = None, // cjlint-ignore !G.FUN.01 config-carrier primary constructor: named result-fields carried verbatim from the validator; reducing them would fragment the report API
         protected let deadEndPrefix!: Array<Int64> = Array<Int64>(), // cjlint-ignore !G.FUN.01 config-carrier primary constructor: named result-fields carried verbatim from the validator; reducing them would fragment the report API
@@ -65,31 +53,20 @@ public class ConsistencyValidationResult {
     
     /**
      * `true` iff a sequential re-execution reproducing every observed result
-     * was found under the chosen consistency model.
-     *
-     * Equivalently, `matchingPermutation.isSome()`. A `false` value means the
-     * recorded concurrent history is *not* consistent under the model — a
-     * genuine consistency violation that is never a false positive (the
-     * validator only reports failure after exhausting every legal
-     * linearization without finding a match).
+     * was found under the chosen consistency model. `false` is a genuine
+     * violation, never a false positive: every legal linearization was tried.
      */
     public prop isConsistent: Bool {
         get() { matchingPermutation.isSome() }
     }
     
     /**
-     * Render the one-line verdict for this iteration as a `PrettyText`.
-     *
-     * Three forms:
-     * - if `exception` is set: `<Model> validation error: <message>` —
-     *   validation could not run;
-     * - if `isConsistent`: `<Model> - found matching ordering after N
-     *   operation checks (P branches pruned, C cache hits)`;
-     * - otherwise: `NOT <model> - no valid ordering found after N operation
-     *   checks (P branches pruned, C cache hits)`.
-     *
-     * The statistics let users profile validation cost and identify the most
-     * expensive iterations.
+     * Render the one-line verdict for this iteration as a `PrettyText`:
+     * `<Model> validation error: <message>` if `exception` is set; otherwise
+     * `<Model> - found matching ordering` if `isConsistent`, else
+     * `NOT <model> - no valid ordering found`, each followed by `after N
+     * operation checks (P branches pruned, C cache hits)`. The statistics
+     * let users profile validation cost and spot expensive iterations.
      *
      * @return a `PrettyText` rendering of the one-line verdict
      */
@@ -105,31 +82,18 @@ public class ConsistencyValidationResult {
 
     /**
      * Render the per-actor mismatch table for the deepest dead-end reached
-     * during the consistency-validation DFS, if any.
+     * during the validation DFS, or `None` when there is nothing to report:
+     * the iteration was consistent, `exception` is set, or no dead-end was
+     * recorded. The `PrettyText` contains a header with the model's
+     * partial-order constraints (e.g. `Ordering: no constraints (all
+     * interleavings valid)`) and a `PrettyTable` with one column per actor
+     * and one sub-row per level of the partial order. Each cell shows
+     * `<opName>: <observed-result>` followed by `✓` (placed at this depth),
+     * `≠ <expected> ✗` (no equivalent in any sequential re-execution at
+     * this depth), or nothing when the operation is not yet reachable
+     * (`-------` barrier or `...` placeholder).
      *
-     * Returns `None` when there is no mismatch to report — either because the
-     * iteration was consistent (`isConsistent == true`), because validation
-     * could not run (`exception` is set), or because no dead-end was recorded
-     * (the DFS found a match without ever pruning a branch). Otherwise
-     * returns a `PrettyText` containing:
-     * - a header line documenting the partial-order constraints under the
-     *   chosen model (e.g. `Ordering: no constraints (all reorderings are
-     *   valid)` for `Serializability`, or `Ordering: per-actor + real-time
-     *   (------- = barrier)` for `Linearizability`);
-     * - a `PrettyTable` with one column per actor and one sub-row per "level"
-     *   of the partial order, where each cell shows `<opName>: <observed-result>`
-     *   followed by `✓` (the operation was successfully placed at this depth),
-     *   `≠ <expected> ✗` (the operation's observed result has no equivalent in
-     *   any sequential re-execution at this depth), or nothing (the operation
-     *   is not yet reachable — `-------` barrier or `...` placeholder).
-     *
-     * The deepest dead-end pinpoints the operation whose mismatch makes the
-     * entire history non-serializable; together with the one-line verdict from
-     * `report()` it gives a precise per-actor diagnostic of the consistency
-     * violation.
-     *
-     * @return a `PrettyText` rendering of the mismatch table, or `None` if
-     *         there is no dead-end to report
+     * @return the mismatch table, or `None` if there is no dead-end to report
      */
     public func getMismatchDetails(): ?PrettyText {
         getMismatchTable()
@@ -170,12 +134,9 @@ public class ConsistencyValidationResult {
         }
 
         for (clique in cliques) { // cjlint-ignore !G.FUN.01 nesting mirrors the linear match>for>if structure of the validation/exploration algorithm; each level performs one distinct step with an early exit, so flattening would obscure the flow
-            // Group operations in this clique by actor, preserving per-actor
-            // order. A single clique (set of mutually-concurrent operations) may
-            // contain more than one operation per actor — this happens e.g.
-            // under Serializability, where the partial order is empty and every
-            // operation is concurrent with every other. Render one sub-row per
-            // "level" so that every operation is shown.
+            // Group this clique's operations by actor, in per-actor order.
+            // A clique (mutually-concurrent operations) may hold several
+            // operations of one actor, hence one sub-row per "level" below.
             let opsByActor = HashMap<Int64, ArrayList<OperationInvocation>>()
             for (opId in clique) {
                 let actorId = operationActorOf(opId)

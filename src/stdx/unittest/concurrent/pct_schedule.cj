@@ -11,30 +11,23 @@ package stdx.unittest.concurrent
 /**
  * Execution mode of a concurrent scenario.
  *
- * - `Stress`: the default Gaussian-backoff probabilistic stress mode. Actors
- *   are released simultaneously and perturbed with random busy-loop backoff;
- *   rare interleavings require many iterations to hit by chance.
- * - `PCT`: Probabilistic Concurrency Testing. The scheduler hands a
- *   single "token" to one actor at a time; switches happen at deterministic
- *   positions — actor operation boundaries, blocking sync operations and
- *   (with `--cj-pct`) right after every atomic operation, the fine-grained
- *   grid — guided by random priorities and a bounded budget of
- *   priority-change points (PCPs). Any bug requiring at most K scheduling
- *   switches is found with a polynomial number of runs, and every executed
- *   schedule is recorded and replayable. Requires the test binary to be
- *   compiled with `--cj-pct` (blocking inside actor operations is otherwise
- *   invisible to the scheduler; activate() rejects uninstrumented binaries).
- * - `DPOR`: Dynamic Partial Order Reduction with sleep sets (the
- *   deterministic model checker). The same token protocol and switch
- *   positions as PCT, but the schedule is driven by the dependency
- *   explorer instead of random priorities: every sync dependency between
- *   segments of different actors is explored in both orders (the race
- *   scan adds backtracking points), and sleep sets prune provably
- *   equivalent siblings. The exploration is deterministic — no seed. The
- *   scenario's `iterations` is the schedule budget. No mtrace runtime
- *   exists, so the per-schedule memory-trace analysis stays in its
- *   no-mtrace mode and reports no data races (see mtrace_ffi.cj).
- *   Requires `--cj-pct` like PCT.
+ * - `Stress` (default): actors run simultaneously, perturbed by random
+ *   Gaussian busy-loop backoff; rare interleavings take many iterations.
+ * - `PCT` (Probabilistic Concurrency Testing): one actor holds the token
+ *   at a time, switched at operation boundaries, blocking sync operations
+ *   and (under `--cj-pct`) after every atomic operation, by random
+ *   priorities and a bounded budget of priority-change points. Any bug
+ *   needing at most K switches is found in a polynomial number of runs;
+ *   every schedule is recorded and replayable. Requires a `--cj-pct` build
+ *   (otherwise blocking inside actor operations is invisible to the
+ *   scheduler and `activate()` rejects the uninstrumented binary).
+ * - `DPOR` (Dynamic Partial Order Reduction with sleep sets): the same
+ *   token protocol, but the dependency explorer drives the schedule
+ *   deterministically (no seed): every sync dependency between segments of
+ *   different actors is explored in both orders and sleep sets prune
+ *   provably equivalent siblings. `iterations` is the schedule budget.
+ *   Requires `--cj-pct` like PCT; with no mtrace runtime the memory-trace
+ *   analysis reports no data races (see mtrace_ffi.cj).
  */
 public enum TestMode {
     | Stress
@@ -43,22 +36,17 @@ public enum TestMode {
 }
 
 /**
- * How the current holders of a primitive relate to an acquire's progress
- * (the cycle abort's wait-for graph is built from this).
+ * How a primitive's current holders block an acquire; the cycle abort's
+ * wait-for graph is built from this. Reserved for the unittest
+ * infrastructure, not a general-purpose API.
  *
- * - `Exclusive`: at most one holder blocks the acquire (mutex, monitor,
- *   reentrant mutex). A parked waiter carries a wait-edge to the tracked
- *   holder — its release is a necessary condition for progress.
- * - `AllHolders`: every current holder must act before the acquire can
- *   proceed (a ReadWriteLock's shared key: a writer needs every reader
- *   gone; a reader is blocked only while a writer holds or waits). Each
- *   tracked holder gets a wait-edge.
- * - `AnyReleaser`: any single release suffices (a semaphore's counted
- *   permits). No individual holder's release is necessary, so no sound
- *   wait-edge exists — semaphore waits never participate in cycle
- *   detection (a false-negative-only limitation).
- *
- * Reserved for the unittest infrastructure; not a general-purpose API.
+ * - `Exclusive`: at most one holder (mutex, monitor, reentrant mutex);
+ *   the waiter gets one wait-edge, whose release is necessary for progress.
+ * - `AllHolders`: every holder must act (a ReadWriteLock's shared key);
+ *   each tracked holder gets a wait-edge.
+ * - `AnyReleaser`: any single release suffices (semaphore permits), so no
+ *   sound wait-edge exists and semaphore waits never join cycle detection
+ *   (false negatives only).
  */
 protected enum PctAcquireSemantics {
     | Exclusive
@@ -67,57 +55,40 @@ protected enum PctAcquireSemantics {
 }
 
 /**
- * Kind of a recorded PCT schedule event.
+ * Kind of a recorded PCT schedule event. The token moved to `to` in every
+ * kind except `Spawn` (`to` is the slot), `Pcp` (`to` is the promoted
+ * actor) and `Deadlock` / `Resume` / `Timer` (`to` is -1).
  *
- * - `Switch`: the token moved from `from` to `to` (`from == -1`: initial release).
- * - `Block`: `from` blocked in a sync primitive; the token moved to `to`.
- * - `Wait`: `from` entered a mediated wait (a contended mutex/semaphore
- *   acquire by an actor, or a condition wait — whose release of the inner
- *   lock is subsumed into this same decision — and the contended Mesa
- *   re-acquire after a notified wait; the mediated future join is a
- *   retained route with no producer today); it parked on its coordinator
- *   gate, keyed by the waited object, and the token moved to `to`.
- * - `Done`: `from` finished; the token moved to `to` (`to == -1`: nobody left).
- * - `Complete`: `from` finished and its completed future flipped waiting
- *   joiners to `Gated` in the same decision (the mediated-completion
- *   event; supersedes `Done` for that exit; reserved — never produced
- *   today); the token moved to `to`.
- * - `Unlock`: `from` unlocked a mutex with mediated waiters (the mediated
- *   acquire protocol): the waiters flipped to `Gated`, the releaser
- *   yielded, and the token
- *   moved to `to` (possibly `from` itself — the releaser competes for the
- *   very next grant; unlocks without waiters stay silent).
- * - `Release`: like `Unlock`, for a semaphore `release` with waiters.
- * - `Notify`: `from` notified a condition (the mediated condition-wait
- *   protocol) with a mediated waiter: a single waiter flipped to `Gated`,
- *   the notifier yielded, and
- *   the token moved to `to` (possibly `from` itself; notifies without
- *   waiters stay silent).
- * - `NotifyAll`: like `Notify`, but every waiter on the condition flipped
- *   (one yield decision covers the batch).
- * - `Spawn`: an actor registered as slot `to` with inserted priority rank
- *   `step` — produced by the window's initial-actor registration (initial
- *   actor `i` takes slot `i`); `from` is the registering side (`-1`: the
- *   runner's initial spawn).
+ * - `Switch`: `from` yielded the token (`from == -1`: initial release).
+ * - `Block`: `from` blocked in a sync primitive.
+ * - `Wait`: `from` parked, keyed by the waited object: a mediated
+ *   mutex/semaphore acquire or condition wait (its inner-lock release is
+ *   part of this event), or the Mesa re-acquire after a notified wait.
+ * - `Done`: `from` finished (`to == -1`: nobody left).
+ * - `Complete`: as `Done`, but the actor's completed future also flipped
+ *   its waiting joiners to `Gated`; reserved, never produced today.
+ * - `Unlock` / `Release`: `from` unlocked a mutex / released a semaphore
+ *   with mediated waiters, which flipped to `Gated`; the releaser yielded
+ *   and `to` may be `from` itself. Without waiters nothing is logged.
+ * - `Notify` / `NotifyAll`: `from` notified a condition with a mediated
+ *   waiter: one / every waiter flipped to `Gated`, the notifier yielded,
+ *   and `to` may be `from` itself. Without waiters nothing is logged.
+ * - `Spawn`: actor `to` registered with inserted priority rank `step`
+ *   (initial actor `i` takes slot `i`); `from` is the registering side
+ *   (`-1`: the runner's initial spawn).
  * - `Pcp`: a priority-change point promoted `to` to top priority.
- * - `FairYield`: `from` voluntarily yielded at a grid point (fair mode);
- *   the token moved to `to`.
- * - `Deadlock`: no gated actor remained while not all actors were done
- *   (recovery is possible — a timed-wait expiry or a non-actor release
- *   can still revive a waiter), OR the park closed a cycle in the
- *   wait-for graph (the cycle abort) — a proven deadlock; the iteration
- *   aborts and every actor unwinds.
- * - `Resume`: the token was claimed back after a deadlock (external wake —
- *   a timed-wait expiry, or a non-actor release flipping a mediated waiter
- *   while the token was stranded).
- * - `Timer`: a virtual-time timeout fired (the clock advanced to the
- *   waiter's deadline at a quiescence point — no gated actor remained —
- *   and the waiter was granted the token directly). `from` is the
- *   timed-out actor; `step` is the logical deadline in nanoseconds.
- *   Unlike `Resume`, a timer fire is a deterministic scheduling decision
- *   and replays: `sleep` and every finite wait of a PCT actor are
- *   simulated through the virtual clock, so their expiry never depends
- *   on wall time.
+ * - `FairYield`: `from` voluntarily yielded at a grid point (fair mode).
+ * - `Deadlock`: no gated actor remained while some actor was not done (a
+ *   timed-wait expiry or a non-actor release can still revive a waiter),
+ *   or the park closed a cycle in the wait-for graph (a proven deadlock).
+ *   The iteration aborts and every actor unwinds.
+ * - `Resume`: the token was claimed back after a deadlock by an external
+ *   wake: a timed-wait expiry, or a non-actor release flipping a mediated
+ *   waiter while the token was stranded.
+ * - `Timer`: at a quiescence point (no gated actor) the virtual clock
+ *   advanced to the deadline in `step` (nanoseconds) and `from` was
+ *   granted the token directly. Unlike `Resume` it replays: PCT actor
+ *   sleeps and finite waits use the virtual clock, never wall time.
  */
 protected enum PctEventKind <: Equatable<PctEventKind> & ToString {
     | Switch
@@ -179,11 +150,9 @@ protected enum PctEventKind <: Equatable<PctEventKind> & ToString {
 }
 
 /**
- * One recorded PCT scheduling decision.
- *
- * `step` is the acting actor's decision counter at the event (incremented
- * at each operation boundary); replay keys on it so a recorded switch
- * reproduces at the exact same boundary.
+ * One recorded PCT scheduling decision. `step` is the acting actor's
+ * decision counter at the event (incremented at each operation boundary);
+ * replay keys on it so a recorded switch reproduces at the same boundary.
  */
 protected struct PctEvent {
     protected PctEvent(
@@ -196,12 +165,9 @@ protected struct PctEvent {
 
 /**
  * Starvation accounting for one actor, derived from the event log.
- * `waits`/`blocks` count the actor's mediated parks / runtime parks;
- * each park's span is the number of subsequent decision events before the
- * actor was granted the token again (the next event picking it, or its
- * post-deadlock `Resume`) — a schedule-clock measure of how long the actor
- * waited while others decided. Parks never answered (a deadlocked or
- * aborted run) count in `openWaits` and contribute their truncated span.
+ * `waits`/`blocks` count its mediated / runtime parks; a park's span is
+ * the number of decision events until the token was granted to the actor
+ * again, truncated for parks never answered, which `openWaits` counts.
  */
 protected struct PctWaitStat {
     public PctWaitStat(
@@ -216,20 +182,15 @@ protected struct PctWaitStat {
 
 /**
  * A recorded (or to-be-replayed) PCT schedule for one scenario iteration.
+ * Obtain one from `ScenarioResult.pctSchedule` after a PCT-mode run and
+ * pass it to `ScenarioBuilder.replaySchedule(...)` to reproduce the same
+ * interleaving with the same binary. Schedules flagged `deadlocked` or
+ * `diverged`, or containing `Resume` events, are rejected at replay load.
  *
- * Obtain one from `ScenarioResult.pctSchedule` after a PCT-mode run and feed
- * it back via `ScenarioBuilder.replaySchedule(...)` to reproduce the exact
- * same interleaving (same binary required).
- *
- * Actor slots: every actor is a dynamically registered child — the runner
- * spawns the initial actors in actor order (initial actor `i` takes slot
- * `i`, each with a `Spawn` event and a drawn priority rank). User-invoked
- * spawns are unmanaged and never register, so only the initial actors
- * take slots. `actorCount` reports the scenario's initial-actor count;
- * `spawnedActors` counts every registered actor.
- *
- * Schedules whose `deadlocked` or `diverged` flags are set, or that contain
- * `Resume` events, are not replayable (rejected at replay load).
+ * Only the initial actors take slots (actor `i` takes slot `i`, with a
+ * `Spawn` event and a drawn priority rank); user-invoked spawns never
+ * register. `actorCount` is the initial-actor count, `spawnedActors`
+ * counts every registered actor.
  */
 public class PCTSchedule {
     protected PCTSchedule(
@@ -240,24 +201,20 @@ public class PCTSchedule {
         protected let diverged!: Bool = false,
         protected let deadlocked!: Bool = false,
         protected let pollCount!: UInt64 = 0, // cjlint-ignore !G.FUN.01 config-carrier signature: the named parameters are the structured configuration/context of this framework step; bundling them into a struct would only move the count
-        protected let gridPoints!: UInt64 = 0, // cjlint-ignore !G.FUN.01 config-carrier signature: the named parameters are the structured configuration/context of this framework step; bundling them into a struct would only move the count
-        internal let starvationSwitches!: UInt64 = 0, // cjlint-ignore !G.FUN.01 config-carrier signature: the named parameters are the structured configuration/context of this framework step; bundling them into a struct would only move the count
-        /** Dynamically spawned actors that registered during the iteration. */
-        internal let spawnedActors!: UInt64 = 0, // cjlint-ignore !G.FUN.01 config-carrier signature: the named parameters are the structured configuration/context of this framework step; bundling them into a struct would only move the count
+        protected let gridPoints!: UInt64 = 0, // cjlint-ignore !G.FUN.01
+        internal let starvationSwitches!: UInt64 = 0, // cjlint-ignore !G.FUN.01
+        /** Actors spawned during the iteration that registered. */
+        internal let spawnedActors!: UInt64 = 0, // cjlint-ignore !G.FUN.01
         /**
-         * The high-water mark of the virtual clock's armed-timer list in
-         * this iteration (a diagnostic): bounded by the waiter count —
-         * each armed wait purges the arming actor's stale entry — and
-         * unbounded only if that purge regressed.
+         * High-water mark of the armed-timer list (virtual clock; diagnostic):
+         * exceeds the waiter count only if the stale-entry purge regressed.
          */
-        protected let timersHighWater!: Int64 = 0, // cjlint-ignore !G.FUN.01 config-carrier signature: the named parameters are the structured configuration/context of this framework step; bundling them into a struct would only move the count
+        protected let timersHighWater!: Int64 = 0, // cjlint-ignore !G.FUN.01
         /**
-         * The actor path of the wait-for cycle that aborted the
-         * iteration (e.g. `[1, 0, 1]` — actor 1 waits on a key held by
-         * actor 0, which waits on the future/key of actor 1). `None` when
-         * no cycle was detected.
+         * Actor path of the wait-for cycle that aborted the iteration
+         * (e.g. `[1, 0, 1]`); `None` when no cycle was detected.
          */
-        protected let deadlockCycle!: ?Array<Int64> = None // cjlint-ignore !G.FUN.01 config-carrier signature: the named parameters are the structured configuration/context of this framework step; bundling them into a struct would only move the count
+        protected let deadlockCycle!: ?Array<Int64> = None // cjlint-ignore !G.FUN.01
     ) {}
 
     /** Single-line diagnostic summary. */
@@ -330,12 +287,7 @@ public class PCTSchedule {
             "${starvationSwitches} starvations, maxWait=${maxWait}, ${status})"
     }
 
-    /**
-     * Starvation accounting, one entry per referenced actor
-     * slot: park counts and wait spans in decision events (see
-     * `PctWaitStat`). Derived from the event log on demand — the hot path
-     * records nothing extra.
-     */
+    /** One `PctWaitStat` per referenced actor slot, derived on demand. */
     protected func waitStats(): Array<PctWaitStat> { // cjlint-ignore !G.FUN.01 single cohesive algorithm block; splitting it would scatter the invariant across helpers without simplifying any step
         var slots = actorCount
         for (ev in events) {
@@ -366,8 +318,7 @@ public class PCTSchedule {
                 } else {
                     blocks[a] += 1
                 }
-                // The grant: the next event that picks `a` (any decision
-                // whose target is `a`), or `a`'s post-deadlock Resume.
+                // The grant: the next event targeting `a`, or its `Resume`.
                 var granted = -1
                 var j = i + 1
                 while (j < events.size) {
@@ -404,7 +355,7 @@ public class PCTSchedule {
         return stats
     }
 
-    /** Multi-line per-actor starvation report (see `waitStats`). */
+    /** Multi-line per-actor starvation report. */
     public func waitStatsReport(): String {
         let stats = waitStats()
         if (stats.size == 0) {
@@ -418,10 +369,3 @@ public class PCTSchedule {
         return s
     }
 }
-
-// ---------------------------------------------------------------------------
-// The runtime contributes NO PCT surface: every scheduling decision point
-// is a dispatch call made from --cj-pct-compiled user code (see the
-// dispatch section of pct_coordinator.cj), and all protocol state lives in
-// the Cangjie-side coordinator.
-// ---------------------------------------------------------------------------

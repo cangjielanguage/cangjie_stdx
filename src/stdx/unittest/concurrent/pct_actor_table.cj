@@ -12,32 +12,18 @@ import std.sync.Monitor
 import std.collection.ArrayList
 
 /**
- * The PCT actor table: the per-actor slot storage of one PCT iteration
- * (pct_coordinator.cj owns and drives it).
+ * The per-actor slot storage of one PCT iteration (the coordinator owns
+ * and drives it): one slot per actor in growable parallel arrays. The
+ * table stores and decides nothing — policy lives in the scheduler,
+ * protocol decisions in the coordinator.
  *
- * Every actor — all dynamically registered through childEnter —
- * occupies one slot: a growable set of parallel arrays holding its
- * identity (thread id), gate, protocol state, priority rank, decision
- * counter, mediated wait registration (key + edge kind), future
- * identity, and the mediated-absorb marker.
- *
- * LOCK CONTRACT: this class is NOT thread-safe on its own. Every method
- * is called by the coordinator under its lock, with ONE exception —
- * `tidToActor`, whose lock-free snapshot protocol is documented on the
- * method. State transitions are semantic (`markWaiting`/`markRunning`/
- * ...): each performs the full consistent mutation, so the parallel
- * arrays can never disagree (e.g. `markRunning` clears the wait
- * registration; `markGated` does too, making "Gated ⇒ no wait
- * registration" hold by construction).
- *
- * The table stores; it decides nothing. Scheduling policy (RNG, PCP,
- * picks) lives in the coordinator/scheduler; protocol decisions live in
- * the coordinator.
+ * LOCK CONTRACT: NOT thread-safe on its own; every method runs under the
+ * coordinator's lock, except the lock-free `tidToActor`. Transitions are
+ * semantic — each is the full consistent mutation of every array (e.g.
+ * `markGated`/`markRunning` also clear the wait registration).
  */
 
-/**
- * Actor states (coordinator-owned; the single source of protocol truth).
- */
+/** Actor states (coordinator-owned; the single source of protocol truth). */
 internal enum PctActorState <: Equatable<PctActorState> {
     | Unused
     | Gated // parked on its gate semaphore (registration, switch-out, post-block)
@@ -62,25 +48,21 @@ internal enum PctActorState <: Equatable<PctActorState> {
 }
 
 /**
- * Park-until-grant gate: the actor-side half of every token hand-off. A
- * granted actor may still be returning through managed frames when the
- * grant fires, so `open` must be safe in either order (an open before the
- * park is simply consumed by the loop). Built on a real std.sync Monitor:
- * precompiled std code, so the parks never re-enter the PCT dispatch.
+ * Park-until-grant gate: the actor-side half of every token hand-off. An
+ * open may precede the park (the grantee can still be in managed frames)
+ * and is then consumed by the park loop. A std.sync Monitor: precompiled
+ * code, so these parks never re-enter the PCT dispatch.
  */
 private class PctGate {
     private let monitor = Monitor()
     private var opened = false
 
-    /** Park the calling actor until a grant consumes the flag. The whole
-     * gate protocol runs in a drain section (pct_engine_lock.cj): the
-     * blocking wait must never hold the engine lock — the grantee's next
-     * region would deadlock on a lock the parked actor still holds — and
-     * the drain is owned HERE, not at each call site, so the invariant is
-     * structural. The gate monitor is a leaf (nothing acquires the engine
-     * lock while holding it), so the non-blocking parts are safe under
-     * the engine lock on either side of the section. Must be called from
-     * inside a region (every park site is). */
+    /** Park the calling actor until a grant consumes the flag. The wait
+     * runs in a drain section (pct_engine_lock.cj): parked with the engine
+     * lock held, the actor would deadlock the grantee's next region. The
+     * drain lives HERE, not at the call sites, and the gate monitor is a
+     * leaf (nothing takes the engine lock holding it), so the rest is safe
+     * under the lock. Must be called inside a region (every park site is). */
     public func park(): Unit {
         pctWithTemporarilyUnlocked { =>
             monitor.lock()
@@ -102,67 +84,36 @@ private class PctGate {
 }
 
 internal class PctActorTable {
-    // cjthread id per actor (>= 1; 0 = not yet started), recorded at each
-    // actor's child-entry registration on its own thread. The sync
-    // dispatchers pass the calling thread's own id; every lookup that
-    // MATTERS is for the calling thread's own entry (same-thread program
-    // order), so plain array reads are safe. Growable: every actor
-    // appends its slot at registration (all actors are dynamically
-    // registered children); the arrays are rebuilt double-size under the
-    // engine lock (pct_engine_lock.cj), and readers
-    // snapshot the array reference before scanning (element identity —
-    // gate objects, tids — is preserved across the copy).
+    // cjthread id per actor (>= 1; 0 = not yet started), recorded by each
+    // actor at its own registration; see tidToActor for the lock-free rule.
     private var actorTids: Array<Int64>
-    // Park-until-grant gates, one per actor: parked on by the actor
-    // (registration, op-boundary switch-out, post-block re-gate) and opened
-    // by every grant. The open-flag protocol is safe in either order
-    // (grant-before-park is consumed by the loop). Growable, like actorTids.
+    // Park-until-grant gates, one per actor (see PctGate).
     private var gates: Array<PctGate>
     private var state: Array<PctActorState>
     private var priority: Array<Int64> // 1 = highest; mutated by PCP/promote
     private var pollCount: Array<UInt64> // per-actor decision counter (replay key)
-    // Per-slot stamp of the most recent park-into-Gated, from a monotone
-    // counter: the fair-mode yield picks the longest-gated (oldest park)
-    // peer. A fixed-preference pick — highest priority in PCT, lowest slot
-    // in DPOR — lets >= 2 waiters spinning against a parked producer yield
-    // to each other forever and starve it (the multi-waiter livelock);
-    // park order reaches the producer first by construction.
+    // Per-slot stamp of the most recent park-into-Gated (monotone counter);
+    // the fair-mode yield picks the smallest — see pickFairYield for why.
     private var gateSeq: Array<UInt64>
     private var gateSeqCounter: UInt64 = 0u64
-    // Mediated waits: what each Waiting actor is waiting on — the key it
-    // parked under (a joined future, a condition, a wrapper's
-    // mutex/semaphore, a virtual-sleep timer key); None otherwise.
-    // The owner's completion (childExit, which runs after execute() set
-    // the result and fired notifyAll) flips every Waiting actor with a
-    // refEq-matching key to Gated BEFORE its own Done/Complete pick — one
-    // atomic decision, so the joiner competes for the very next grant and
-    // no runtime wake can race the schedule.
+    // Mediated waits: the key each Waiting actor parked under (a joined
+    // future, a condition, a wrapper's mutex/semaphore, a virtual-sleep
+    // timer key); None otherwise. The owner's childExit flips every
+    // refEq-matching waiter to Gated BEFORE its own Done/Complete pick:
+    // one atomic decision, so no runtime wake can race the schedule.
     private var waitKey: Array<?Object>
-    // The edge semantics of each Waiting actor's park in the cycle
-    // abort's wait-for graph (set with waitKey at park time, cleared
-    // with it at the flip). The cycle detector follows these edges.
+    // Edge semantics of each Waiting actor's park in the wait-for graph
+    // (set and cleared together with waitKey).
     private var waitEdge: Array<PctWaitEdgeKind>
-    // Each dynamic child's future identity (recorded at registration; a
-    // retained route with no producer — no future-identified child
-    // registers today). The mediated-wait decision scans it: a waiter
-    // whose future has a live registered child owner is mediated (the
-    // owner's childExit is the guaranteed completion observer);
-    // everything else (external owner, already-exited owner, timed
-    // wait) keeps the runtime-park fallback.
+    // Each dynamic child's future identity, recorded at registration (a
+    // retained route; see liveChildOwner).
     private var myFuture: Array<?Object>
-    // The virtual-timer fired marker: set (under the engine lock)
-    // when a PctClock timer fires this actor — flipping it out of its
-    // timed Waiting park and granting it the token — and consumed by the
-    // actor's own wake path (the timed wrapper/mediated loop reads it to
-    // distinguish "woken because the deadline passed" from "woken by a
-    // notify/completion flip").
+    // Set when a PctClock timer fires this actor out of its timed Waiting
+    // park; its wake path reads it to tell a timeout from a notify flip.
     private var timerFired: Array<Bool>
-    // Slots in use: every registered actor so far — the runner's initial
-    // actors (spawned sequentially by the runner in actor order, so
-    // initial actor i takes slot i), plus any child registering with a
-    // future identity (a retained route; no producer today —
-    // user-invoked spawns never register). All iteration bounds use
-    // this, not actorCount.
+    // Slots in use: the runner spawns the initial actors in actor order,
+    // so initial actor i takes slot i (user-invoked spawns never register).
+    // All iteration bounds use this, not actorCount.
     private var slots: Int64
 
     internal init() {
@@ -185,14 +136,11 @@ internal class PctActorTable {
     }
 
     /**
-     * Grow the table to cover `slot` (called at registration; a replay may
-     * re-bind a recorded slot below the current count, which never
-     * shrinks). Rebuilds every array double-size; element identity (gate
-     * objects, tids, priorities) is preserved: the arrays are copied, and
-     * lock-free readers (tidToActor) hold snapshots. NOTE: `slots` is
-     * published BEFORE the arrays are swapped, so a lock-free reader can
-     * momentarily see the torn pair — tidToActor bounds its scan by the
-     * snapshot's own length for exactly that reason.
+     * Grow the table to cover `slot` (a replay may re-bind a lower slot;
+     * `slots` never shrinks): under the engine lock every array is rebuilt
+     * double-size, element identity preserved, so lock-free readers can
+     * keep snapshots of the old arrays. NOTE: `slots` is published BEFORE
+     * the arrays are swapped — see tidToActor for the reader-side rule.
      */
     internal func ensureSlot(slot: Int64): Unit {
         if (slot >= slots) {
@@ -222,25 +170,19 @@ internal class PctActorTable {
         gates = Array<PctGate>(newCap, { i => if (i < cap) { gates[i] } else { PctGate() } })
     }
 
-    // ------------------------------------------------------------------
-    // Identity.
-    // ------------------------------------------------------------------
+    // --- Identity ---
 
     // cjthread id -> actor index; 0 (unregistered) never matches a real
-    // tid (ids are >= 1). LOCK-FREE (the one exception to the lock
-    // contract): entries are written once by each actor on its own
-    // thread, and every lookup that matters is the calling thread's own
-    // entry (same-thread program order). The array reference is
-    // snapshotted before scanning, and the scan is bounded by the
-    // SNAPSHOT'S OWN LENGTH, never by `slots`: ensureSlot publishes the
-    // new `slots` before swapping in the grown arrays, so a lock-free
-    // reader can see the torn pair (new bound, old array) — indexing by
-    // `slots` would go out of bounds on a table mid-grow (or still
-    // empty, before the first registration). The snapshot's length is
-    // always self-consistent; an entry beyond it can only be one this
-    // reader registered itself (its own ensureSlot/setTid precede the
-    // read in program order, so its entry is in the snapshot), and the
-    // uninitialized tail entries (tid 0) never match a real tid.
+    // tid (>= 1). LOCK-FREE, the one exception to the lock contract: each
+    // entry is written once by its own actor on its own thread (single
+    // writer), and every lookup that matters is the caller's own entry,
+    // which its registration precedes in program order. The scan is
+    // bounded by the SNAPSHOT'S OWN LENGTH, never `slots`: ensureSlot
+    // publishes `slots` before the grown arrays, so a lock-free reader can
+    // see the torn pair (new bound, old array), and indexing by `slots`
+    // could go out of bounds (mid-grow, or on a still-empty table). An
+    // entry beyond the snapshot can only be the reader's own, already in
+    // it; the uninitialized tail is 0.
     internal func tidToActor(tid: Int64): ?Int64 {
         let tids = actorTids
         let n = tids.size
@@ -259,14 +201,10 @@ internal class PctActorTable {
         actorTids[slot] = tid
     }
 
-    /**
-     * Claim `tid` for `slot` (registration, on the child's thread):
-     * clears any pooled-cjthread predecessor's stale tid and reports
-     * the first LIVE predecessor still holding the tid, if any — a
-     * live actor can never share a tid with the registering child, so
-     * the caller turns a hit into a protocol failure. Returns the live
-     * predecessor's slot, or -1.
-     */
+    /** Claim `tid` for `slot` (on the child's thread): clears a pooled
+     * cjthread predecessor's stale tid and returns the first LIVE
+     * predecessor still holding it, or -1. A live actor can never share
+     * the child's tid, so the caller reports a hit as a protocol failure. */
     internal func claimTid(slot: Int64, tid: Int64): Int64 {
         var live: Int64 = -1
         var i: Int64 = 0
@@ -292,16 +230,14 @@ internal class PctActorTable {
         return actorTids[slot]
     }
 
-    // ------------------------------------------------------------------
-    // Protocol state: queries.
-    // ------------------------------------------------------------------
+    // --- Protocol state: queries ---
 
     internal func stateOf(slot: Int64): PctActorState {
         return state[slot]
     }
 
-    /** The stamp of the actor's most recent park-into-Gated (monotone;
-     * smaller = gated longer). Read by the fair-mode yield's pick. */
+    /** The stamp of the actor's most recent park-into-Gated (smaller =
+     * gated longer); read by the fair-mode yield. */
     internal func gateSeqOf(slot: Int64): UInt64 {
         return gateSeq[slot]
     }
@@ -330,9 +266,7 @@ internal class PctActorTable {
         return false
     }
 
-    /** The other actors parked on their gates (the obstruction-rescue
-     * candidates at a starvation switch — the peers a rescue branch can
-     * grant; mirrors hasGatedPeer's condition). */
+    /** The other Gated actors (the obstruction-rescue candidates). */
     internal func gatedPeersOf(me: Int64): Array<Int64> {
         let out = ArrayList<Int64>()
         var i: Int64 = 0
@@ -345,8 +279,7 @@ internal class PctActorTable {
         return out.toArray()
     }
 
-    /** Any actor parked in a sync primitive or a mediated wait? (The
-     * deadlock-recording condition when the token strands.) */
+    /** Any actor Blocked or Waiting? (The deadlock record's condition.) */
     internal func anyWaitingOrBlocked(): Bool {
         var i: Int64 = 0
         while (i < slots) {
@@ -370,14 +303,10 @@ internal class PctActorTable {
         return true
     }
 
-    // ------------------------------------------------------------------
-    // Protocol state: transitions (each is the full consistent mutation).
-    // ------------------------------------------------------------------
+    // --- Protocol state: transitions (each the full consistent mutation) ---
 
-    /** Park registration: the actor is gated, waiting on nothing. Also
-     * the flip target of a notified waiter (whose registration the
-     * transition clears). Stamps the gate-order sequence (the fair-mode
-     * yield picks by it — see gateSeqOf). */
+    /** Gated and waiting on nothing (also the flip of a notified waiter,
+     * whose registration this clears); stamps the gate-order sequence. */
     internal func markGated(slot: Int64): Unit {
         state[slot] = Gated
         gateSeqCounter += 1u64
@@ -391,16 +320,14 @@ internal class PctActorTable {
         state[slot] = Blocked
     }
 
-    /** Mediated wait: parked on its own gate, keyed by the waited
-     * object, with the wait-for-graph edge semantics. */
+    /** Mediated wait: parked on its own gate, keyed by the waited object. */
     internal func markWaiting(slot: Int64, key: Object, edge: PctWaitEdgeKind): Unit {
         state[slot] = Waiting
         waitKey[slot] = Some(key)
         waitEdge[slot] = edge
     }
 
-    /** Token grant / uncontended acquire: running again, the wait
-     * registration (if any) consumed. */
+    /** Token grant / uncontended acquire: running, no wait registration. */
     internal func markRunning(slot: Int64): Unit {
         state[slot] = Running
         waitKey[slot] = None
@@ -413,10 +340,8 @@ internal class PctActorTable {
     }
 
     /** The unique Running slot (the token holder), or -1 (quiescence /
-     *  pre-release). The token protocol keeps at most one Running actor;
-     *  the DPOR spawn-edge hook uses this to identify the spawner at a
-     *  child's registration (the spawner really-parks on the registrar
-     *  while holding the token, so its table state stays Running). */
+     * pre-release). The DPOR spawn-edge hook finds the spawner here: it
+     * really-parks on the registrar holding the token, so it stays Running. */
     internal func runningSlot(): Int64 {
         var i: Int64 = 0
         while (i < slots) {
@@ -428,9 +353,7 @@ internal class PctActorTable {
         return -1
     }
 
-    // ------------------------------------------------------------------
-    // Mediated wait registration (queries for the wait-for graph).
-    // ------------------------------------------------------------------
+    // --- Mediated wait registration (wait-for graph queries) ---
 
     internal func waitKeyOf(slot: Int64): ?Object {
         return waitKey[slot]
@@ -440,13 +363,9 @@ internal class PctActorTable {
         return waitEdge[slot]
     }
 
-    /**
-     * Flip Waiting actors keyed on `key` (refEq) to Gated — up to `max`
-     * (`notify` flips a single waiter; `unlock`/`release`/`notifyAll` flip
-     * all): the key owner's completion (childExit, for futures) or release
-     * (medRelease, for mutexes/semaphores/conditions) makes them eligible;
-     * the very next pick sees them. Returns how many flipped.
-     */
+    /** Flip up to `max` Waiting actors keyed on `key` (refEq) to Gated
+     * (`notify` flips one waiter; `unlock`/`release`/`notifyAll` all), so
+     * the very next pick sees them. Returns how many flipped. */
     internal func flipWaiting(key: Object, max!: Int64 = Int64.Max): Int64 {
         var flipped: Int64 = 0
         var i: Int64 = 0
@@ -462,27 +381,19 @@ internal class PctActorTable {
         return flipped
     }
 
-    // ------------------------------------------------------------------
-    // Future ownership (recorded at child registration).
-    // ------------------------------------------------------------------
+    // --- Future ownership (recorded at child registration) ---
 
     /** Record `slot`'s own future identity (its `ident` at registration). */
     internal func setMyFuture(slot: Int64, f: Object): Unit {
         myFuture[slot] = Some(f)
     }
 
-    /**
-     * The live registered child-owner slot of `f` (None = none). myFuture
-     * is recorded at child registration and the child is running
-     * (state != Finished) exactly while its future may still be
-     * incomplete — an already-completed future's owner is Finished (or
-     * mid-exit holding the token, which excludes a concurrent waiter), so
-     * the scan is exact. Only children registered with a future identity
-     * carry myFuture entries: runner-actor and external-thread owners
-     * never mediate. Used by the mediated-join decision and as the
-     * wait-for cycle abort's future edge target — a retained route with
-     * no producer today (no future-identified child registers).
-     */
+    /** The live registered child-owner slot of `f` (None = none). The scan
+     * is exact: an owner is not Finished exactly while its future may be
+     * incomplete (a completed future's owner is Finished, or mid-exit
+     * holding the token, which excludes a concurrent waiter). Only
+     * future-identified children carry entries (none register today — a
+     * retained route; runner actors and external threads never mediate). */
     internal func liveChildOwner(f: Object): ?Int64 {
         var i: Int64 = 0
         while (i < slots) {
@@ -496,10 +407,8 @@ internal class PctActorTable {
         return None
     }
 
-    // ------------------------------------------------------------------
-    // The virtual-timer fired marker (see the field comment; both sides
-    // run under the engine lock).
-    // ------------------------------------------------------------------
+    // --- The virtual-timer fired marker (both sides under the engine lock) ---
+
     internal func setTimerFired(slot: Int64, on: Bool): Unit {
         timerFired[slot] = on
     }
@@ -508,10 +417,7 @@ internal class PctActorTable {
         return timerFired[slot]
     }
 
-    // ------------------------------------------------------------------
-    // Priorities (storage; the draw/promote policy stays with the
-    // scheduler — these are the dense-rank primitives it drives).
-    // ------------------------------------------------------------------
+    // --- Priorities (storage; the policy stays with the scheduler) ---
 
     internal func priorityOf(slot: Int64): Int64 {
         return priority[slot]
@@ -547,9 +453,7 @@ internal class PctActorTable {
         priority[slot] = rank
     }
 
-    // ------------------------------------------------------------------
-    // Decision counters (the replay key).
-    // ------------------------------------------------------------------
+    // --- Decision counters (the replay key) ---
 
     internal func bumpPoll(slot: Int64): Unit {
         pollCount[slot] += 1u64
@@ -564,9 +468,7 @@ internal class PctActorTable {
         pollCount[slot] = 0u64
     }
 
-    // ------------------------------------------------------------------
-    // Gates: the actor-side half of every token hand-off.
-    // ------------------------------------------------------------------
+    // --- Gates ---
 
     /** Park the calling actor until a grant (see PctGate). */
     internal func park(slot: Int64): Unit {

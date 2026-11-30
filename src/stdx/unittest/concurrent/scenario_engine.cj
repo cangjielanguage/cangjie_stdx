@@ -263,20 +263,6 @@ internal class PctEngine<S> <: ModeEngine<S> {
         }
     }
 
-    // PCT mode.
-    //
-    // A token protocol with all policy on the Cangjie side: the
-    // coordinator (pct_coordinator.cj) hands a single token to one actor
-    // at a time, switching at actor operation boundaries, blocking
-    // operations and completion; the iteration choreography lives in this
-    // package and is driven through `runPctWindow`.
-    //
-    // Instrumentation is compile-time only: code built with --cj-pct gets
-    // a PCT grid point after every atomic operation and its std.sync
-    // imports redirected to stdx.unittest.sync, whose wrappers report
-    // lock/wait parks to the coordinator via pctSyncEnter/pctSyncExit.
-    // The runtime is PCT-free.
-
     public override func runIterationBody(iteration: Int64, state: S): ScenarioIterationResult { // cjlint-ignore !G.FUN.01 single cohesive algorithm block; splitting it would scatter the invariant across helpers without simplifying any step
         let history = ConcurrentHistory()
         runner.beginActors(state)

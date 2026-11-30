@@ -14,141 +14,65 @@ import std.sync.Monitor
 
 /**
  * The Cangjie-side PCT coordinator: the token protocol engine of one PCT
- * iteration — every park, every wake, every token transfer — plus the
- * iteration lifecycle (activation, the spawn-driven registration flow,
- * the window drain, the schedule snapshot). The one class every external
- * caller talks to; the policy and storage it drives live in the
- * components it composes:
+ * iteration (every park, wake and token transfer) plus the iteration lifecycle
+ * (activation, registration, the window drain, the schedule snapshot) — the one
+ * class external callers talk to. It composes PctActorTable (per-actor slots),
+ * PctScheduler (the policy and its schedule log, driven through the PctTransfer
+ * API — the log, the replay cursor and the divergence flag stay
+ * scheduler-internal), PctWaitForGraph (cycle detection), PctSpawnRegistrar
+ * (spawn registration) and the ABI entries of pct_dispatch.cj.
  *
- *  - PctActorTable (pct_actor_table.cj): the per-actor slot storage —
- *    identity, gates, protocol state, priority ranks, decision counters,
- *    mediated wait registrations, future identities, absorb markers;
- *  - PctScheduler (pct_scheduler.cj): the scheduling policy — the seeded
- *    RNG (registration ranks, PCP draws), the grant picks, the
- *    starvation/fair-mode recovery, and the schedule log (pct_schedule_log.cj)
- *    with it: every decision's event recording and the replay-vs-record
- *    branching are scheduler-internal, so this coordinator requests
- *    decisions (the PctTransfer API) and never sees the log, the replay
- *    cursor, or the divergence flag;
- *  - PctWaitForGraph (pct_wait_graph.cj): the cycle abort's deadlock
- *    detection — tracked lock ownership and the park-time cycle search;
- *  - PctSpawnRegistrar (pct_spawn_registrar.cj): the dynamic-spawn
- *    handshake — the expectation, the bounded registration waits, the
- *    registered-actor count;
- *  - pct_dispatch.cj holds the compiler/wrapper ABI (pctActiveCoord and
- *    the pct* entry points), and pct_children.cj the no-op spawn-site
- *    ABI stubs kept for link compatibility.
+ * LOCKING: every method runs inside ONE engine region owned by its caller's
+ * route (pctRoute in pct_dispatch.cj; the primitive in pct_engine_lock.cj).
+ * Bodies are assume-locked code (the *Locked naming) and never manage the lock:
+ * blocking waits go through drain sections (pctWithTemporarilyUnlocked, owned
+ * by PctGate.park and the two monitor waits — a park under the lock would
+ * deadlock the grantee), so a route's region survives a body's parks and nested
+ * bodies are plain nested calls. Wakes run under the lock (a gate open is a
+ * non-blocking notify; the gate monitors are leaves): the woken thread merely
+ * contends until the waking region ends. Not routed: buildSchedule (its throws
+ * ARE the surfacing), awaitRegisteredActors and onSpawnSiteAfter (the
+ * registrar's waits need the engine lock free for the registering child's
+ * route), and activate/loadReplay (called before the reference install).
  *
- * All PCT decision points are dispatch calls — compiler-emitted in
- * `--cj-pct`-compiled code, or made by the precompiled stdx.unittest.sync
- * wrappers — dispatched through the package-level active-iteration
- * reference:
- *  - `pctGridDispatchRw` after every atomic operation (the fine-grained grid);
- *  - `pctSyncEnter`/`pctSyncExit` around the deliberately unmediated parks
- *    only (timed condition/monitor waits and multiConditionMonitor waits in
- *    the wrappers — their expiry or wake is external by design; contended
- *    lock acquires are mediated instead);
- *  - the runner-driven operation boundaries (pollSelf).
- * This coordinator performs all filtering and dedup by its own state:
- *  - thread-id -> actor mapping (the table, recorded at each actor's
- *    child-entry registration — every actor is a dynamically registered
- *    child, the runner's initial actors included);
- *  - the sync enter proceeds only for the token holder (the transfer
- *    itself is the dedup: after an enter fires, the actor is no longer
- *    `Running`, so any hypothetical re-entrant dispatch is absorbed);
- *  - the sync exit proceeds only for `Blocked` actors (their runtime
- *    park inside a wrapper bracket completed); `Finished` absorbs are
- *    expected (pooled-cjthread reuse);
- *  - any other dispatch-in-state combination increments `protocolViolations`
- *    (it must stay zero; buildSchedule fails loudly otherwise).
+ * EXCEPTIONS: the route's catch delegates to handleException. Engine-control
+ * aborts and wrapped user-closure failures (PctUserClosureError) rethrow to
+ * unwind user code; anything else is recorded as the iteration's protocol
+ * failure and the route returns None (the caller applies its degraded value).
  *
- * The framework's own synchronization (the engine lock, the actor
- * gates) is plain std.sync — safe because this package is precompiled
- * WITHOUT `--cj-pct`, so the compiler-inserted dispatch calls exist only
- * in user-binary code and can never re-enter the coordinator through
- * framework-internal parks (enforced by the compilation boundary).
+ * DISPATCH: all decision points are dispatch calls through the package-level
+ * active-iteration reference — compiler-emitted in `--cj-pct`-compiled code, or
+ * made by the precompiled stdx.unittest.sync wrappers (`pctGridDispatchRw`
+ * after every atomic operation; `pctSyncEnter`/`pctSyncExit` around the
+ * deliberately unmediated parks only — timed condition/monitor and MCM waits,
+ * whose expiry or wake is external by design; contended acquires are mediated
+ * instead; the runner-driven op boundaries, pollSelf). This class filters and
+ * dedups by its own state: thread-id -> actor (the table, recorded at
+ * child-entry registration); a sync enter only for the token holder (the
+ * transfer is the dedup: a re-entrant dispatch meets a non-`Running` actor and
+ * is absorbed); a sync exit only for `Blocked` actors; `Finished` absorbs
+ * expected. Anything else increments `protocolViolations`, which must stay zero
+ * (buildSchedule fails loudly otherwise). The framework's own synchronization
+ * is plain std.sync: this package is precompiled WITHOUT `--cj-pct`, so
+ * inserted dispatch calls exist only in user-binary code and can never re-enter
+ * the coordinator through framework-internal parks (the compilation boundary).
  *
- * Every method below runs inside ONE engine region owned by its caller's
- * route (pctRoute, pct_dispatch.cj — the dispatch entries and the
- * window's lifecycle calls; the primitive lives in pct_engine_lock.cj):
- * the bodies are plain assume-locked code (matching the *Locked helper
- * naming) and never manage the lock themselves — the blocking waits go
- * through drain sections (pctWithTemporarilyUnlocked, owned by
- * PctGate.park and the two monitor waits — a park under the lock would
- * deadlock the grantee), so a route's region composes across a body's
- * parks (the drain releases the region's hold and restores it). Nested
- * bodies are plain nested calls inside the one region (pollSelf's poll,
- * medCondWait's Mesa re-acquire). Wakes run under the lock: a gate open
- * is a non-blocking notify and the gate monitors are leaves, so the
- * woken thread merely contends until the waking region ends. The route's
- * catch delegates to handleException: engine-control aborts (the
- * wait-for cycle abort, the external-wait rejection, the DPOR
- * obstruction recovery) and wrapped user-closure failures
- * (PctUserClosureError, unwrapped at the route) rethrow — they must
- * unwind user code; everything else is recorded as the iteration's
- * protocol failure and the route returns None — the caller applies its
- * degraded value, surfaced by buildSchedule. Exceptions to the routing:
- * buildSchedule (a plain region — its throws ARE the surfacing),
- * awaitRegisteredActors/onSpawnSiteAfter (the registrar's bounded waits
- * must run without the engine lock — the registering child's route
- * needs it), and activate/loadReplay (called before the reference
- * install).
+ * Decision sites (all serialized by the engine lock): `poll`,
+ * `handleBlockEventLocked`, `handleParkEventLocked`, `medAcquire`/`medRelease`,
+ * `medCondWait`, `onSyncExit`, `childExit`, `releaseFirst`.
  *
- * Decision sites (all serialized by the engine lock):
- *  - `poll`: op boundaries, decided by the holder itself (ordinary Cangjie
- *    code with direct coordinator access — no runtime involvement);
- *  - `handleBlockEventLocked` (via onSyncEnter): the holder is about to park
- *    in a sync primitive; the token must move (or the deadlock is recorded);
- *  - `handleParkEventLocked` (via onSyncEnter with a future key): the mediated
- *    wait — the holder parks on its own gate instead of the
- *    runtime; the owner's childExit flips it before the completion pick;
- *  - `medAcquire`/`medRelease` (via pctMedAcquire/pctMedUnlock/
- *    pctMedRelease from the stdx.unittest.sync wrappers): the mediated
- *    acquire protocol — contended acquires park on the actor's gate
- *    keyed by the primitive, and unlocks/releases with
- *    waiters are yield points that flip and pick;
- *  - `medCondWait` and the notify-side `medRelease` (via pctCondWait/
- *    pctMedNotify/pctMedNotifyAll): the mediated condition-wait protocol
- *    — a wait releases the inner lock, parks keyed by the condition,
- *    and re-acquires on wake (the two-stage Mesa re-wait);
- *    notifies flip condition waiters (one for `notify`, all for
- *    `notifyAll`) and yield;
- *  - `onSyncExit` (the unblock): the actor's primitive completed; it
- *    re-gates (parks on its gate, in managed frames below the user's
- *    call) or, after deadlock recovery, claims the token and returns
- *    without parking;
- *  - `childExit`: actor completion (every actor is a dynamic child; the
- *    entry wrapper's finally for user children, the runner
- *    closure's for the initial actors), with the mediated-wait flip for
- *    user children;
- *  - `releaseFirst`: the iteration start (the runner thread, after the
- *    initial actors registered).
- *
- * The wait-for cycle abort (deadlock finality): every park runs a wait-for cycle check
- * first (the graph's holder side is the tracked-ownership table maintained
- * by medAcquire/medRelease/medCondWait; its waiter side is the per-actor
- * wait key + edge kind). A cycle closed by a park is a proven deadlock:
- * `abortIterationLocked` logs the `Deadlock` event, wakes every actor
- * parked on its gate (their parks return without a grant), and from then
- * on every actor-side coordinator entry throws `PctDeadlockError`, which
- * unwinds each actor through its child entry (the entry wrapper for
- * user-invoked children, the runner's closure bracket for the initial
- * actors) so its future resolves — the
- * runner's drain completes and the iteration fails with the recorded
- * schedule and the cycle path instead of hanging. Deadlocks without a
- * cycle (a semaphore starved with nobody to release it, a condition
- * nobody notifies) keep the recoverable park + `Deadlock` + `Resume`
- * behavior; they cannot be proven final, because an external thread may
- * still act.
+ * Deadlock finality: every park runs a wait-for cycle check first; a closed
+ * cycle is a proven deadlock, and abortIterationLocked unwinds every actor. A
+ * cycle-free deadlock (a starved semaphore, an unnotified condition) keeps the
+ * recoverable park + `Deadlock` + `Resume` behavior: an external thread may
+ * still act, so it cannot be proven final.
  */
 /**
- * The cycle abort's iteration-abort exception. Thrown by every coordinator
- * entry once a wait-for cycle has been detected (and by the detecting park
- * itself): it unwinds the actor's user code through its child entry, and
- * `Future.execute` contains it into the actor's future, so the runner's drain
- * completes instead of hanging on a true deadlock. Internal on purpose —
- * user code must not catch it (a catch-and-continue loop would defeat the
- * abort; the next coordinator entry throws again anyway).
+ * The cycle abort's exception, thrown by every coordinator entry once a
+ * wait-for cycle has been detected (and by the detecting park). It unwinds the
+ * actor's user code through its child entry, and `Future.execute` contains it
+ * into the actor's future, so the runner's drain completes instead of hanging.
+ * Internal on purpose: user code must not catch it.
  */
 internal class PctDeadlockError <: Exception {
     internal init(message: String) {
@@ -157,20 +81,13 @@ internal class PctDeadlockError <: Exception {
 }
 
 /**
- * Thrown by the future-wait mediation gate (a retained engine-side
- * entry, currently unreachable — the compiler emits no future-wait
- * gate) when a registered actor tries to join a
- * future owned outside the scenario (a spawn from uninstrumented code, a
- * stray thread, or any completion source the coordinator cannot see): no
- * flip source exists, so the join can never be mediated — it would either
- * park forever (untimed) or really park in the runtime with the schedule
- * blind to it. The wait is rejected instead: the failure is recorded as
- * the iteration's protocol failure (surfaced by buildSchedule even if
- * user code catches the throw) and the error unwinds the actor, which
- * bounds the case and makes it diagnosable.
- * Internal on purpose — user code must not catch it (a catch-and-continue
- * cannot hide the failure: the protocol-failure record fails the
- * iteration at buildSchedule regardless).
+ * Thrown by the future-wait mediation gate (currently unreachable — the
+ * compiler emits no future-wait gate) when a registered actor joins a future
+ * owned outside the scenario (an uninstrumented spawn, a stray thread, any
+ * completion source the coordinator cannot see): no flip source exists, so the
+ * join could never be mediated. The wait is rejected and the failure recorded
+ * as the iteration's protocol failure (surfaced by buildSchedule even if user
+ * code catches the throw). Internal on purpose.
  */
 internal class PctExternalWaitError <: Exception {
     internal init(message: String) {
@@ -179,17 +96,13 @@ internal class PctExternalWaitError <: Exception {
 }
 
 /**
- * The wrapper for a user closure's own failure (an acquire probe, a
- * condition wait's inner lock release) while it runs inside an engine
- * region: thrown by the closure brackets (medAcquire's probe,
- * medCondWait's release) so nested regions rethrow it verbatim past the
- * protocol-failure record — an engine region cannot know whether it is
- * the outermost one, so the classification must travel with the
- * exception — and unwrapped back to the original at the dispatch route
- * (pctRoute, pct_dispatch.cj): the actor's operation must see its own
- * exception, not a framework failure. Internal on purpose: it exists
- * only between the brackets and the dispatch boundary; user code never
- * sees it.
+ * Wraps a user closure's own failure (an acquire probe, a condition wait's
+ * inner lock release) inside an engine region. Thrown by the closure brackets
+ * (medAcquire's probe, medCondWait's release) so nested regions rethrow it
+ * verbatim past the protocol-failure record (a region cannot know whether it is
+ * the outermost), and unwrapped to the original at the route (pctRoute,
+ * pct_dispatch.cj): the operation must see its own exception, not a framework
+ * failure. Internal; user code never sees it.
  */
 internal class PctUserClosureError <: Exception {
     internal let inner: Exception
@@ -201,99 +114,63 @@ internal class PctUserClosureError <: Exception {
 }
 
 internal class PctCoordinator {
-    // Configuration (one iteration; the schedule-report echo — the live
-    // policy state lives in the scheduler).
+    // One iteration's configuration, echoed in the schedule report.
     private let seed: UInt64
     private let actorCount: Int64
     private let pcpBudget0: Int64
 
-    // Protocol state (under the engine lock, pct_engine_lock.cj).
-    // The per-actor slot storage: identity (tids), gates, protocol state,
-    // priority ranks, decision counters, mediated wait registrations (key +
-    // edge kind), future identities and the mediated-absorb markers —
-    // every actor's slot exists here, grown at registration. See
-    // pct_actor_table.cj for the storage contract (semantic transitions;
-    // lock-free tidToActor).
+    // Protocol state (under the engine lock, pct_engine_lock.cj): the per-actor
+    // slots, grown at registration (see pct_actor_table.cj).
     private let table = PctActorTable()
-    // The cycle abort's wait-for graph: tracked lock ownership plus the
-    // park-time cycle search (see pct_wait_graph.cj). The detection half
-    // only — the abort action (wave, strand, throw) stays below.
+    // The cycle abort's wait-for graph: detection only (pct_wait_graph.cj); the
+    // abort action stays below. Holder side: the holds tracked by
+    // medAcquire/medRelease/medCondWait; waiter side: each actor's wait key +
+    // edge kind.
     private let graph = PctWaitForGraph(table: table)
     private var holder: Int64 = -1
     private var deadlocked: Bool = false
 
-    // The scheduling policy: PctBaseScheduler's concrete implementation —
-    // PCT's seeded decision stream (RNG, PCP draws, registration ranks)
-    // by default, or the factory-injected policy (DPOR's guide-driven
-    // scheduler). The grant picks, the starvation/fair-mode recovery,
-    // and the schedule log it owns (event recording and the
-    // replay-vs-record branching are its internals — this coordinator
-    // requests decisions through its transfer API). A pure function of
-    // the actor table plus the policy's own state, no parks or wakes.
-    // See pct_scheduler_base.cj; driven under `lock` (which is what
-    // makes the not-thread-safe RNG single-threaded by construction).
+    // The scheduling policy: PctScheduler (PCT's seeded decision stream) or the
+    // factory-injected policy (DPOR's guide-driven scheduler) — a pure function
+    // of the actor table plus its own state, no parks or wakes; driven under
+    // `lock`, which keeps the not-thread-safe RNG safe.
     private let sched: PctBaseScheduler
 
-    // ------------------------------------------------------------------
-    // Dynamic actors: actors register dynamically at window start
-    // through childEnter — the runner's initial actors, slot i = array
-    // order, entering with ident = None (no expectation to match, no
-    // join identity; an internal call site the runner owns, unreachable
-    // for strays). User-invoked spawns are unmanaged and never register
-    // (they run as plain threads, invisible to the scheduler; see
-    // pct_children.cj); the dynamic-registration machinery for
-    // future-identified children (the spawn-site expectation, the
-    // Some(future) childEnter/childExit routes) is retained but
-    // currently has no producer. The registration coordination — the
-    // expectation, the bounded registration waits, the actor count —
-    // lives in the spawn registrar (pct_spawn_registrar.cj).
-    // ------------------------------------------------------------------
-
+    // Registration coordination for dynamic actors (expectation, bounded waits,
+    // actor count) — see the Dynamic actors section at childEnter.
     private let registrar = PctSpawnRegistrar()
-    // Set when a wait-for cycle aborts the iteration (the cycle abort).
-    // From that point every actor-side coordinator entry throws
-    // PctDeadlockError (the abort wave has already woke every actor parked
-    // on its gate), exits complete silently, and the runner fails the
+    // Set by a wait-for cycle abort: every actor-side entry then throws
+    // PctDeadlockError, exits complete silently, and the runner fails the
     // iteration with the recorded schedule instead of draining forever.
     private var aborted: Bool = false
     // The actor path of the detected cycle (reported on the schedule).
     private var deadlockCycle: ?Array<Int64> = None
-    // Window-close drain: every Finished transition signals this; the
-    // draining thread waits on it between token pushes until every slot
-    // is Finished.
+    // Window-close drain: every Finished transition signals it; the draining
+    // thread waits on it between token pushes until every slot is Finished.
     private let drainMonitor = Monitor()
 
-    // Dispatch handlers must never throw non-abort exceptions (their calls
-    // sit inside user frames; a protocol failure must not unwind into user
-    // code); a failure is recorded here and surfaced by buildSchedule.
-    // the route does the recording (handleException): any exception
-    // engine region that is neither an engine-control abort nor a wrapped
-    // user-closure failure (PctUserClosureError) lands here, and the
-    // region's caller gets None — its `??` fallback then applies the
-    // degraded value.
+    // A dispatch failure recorded by the route (handleException) — neither an
+    // engine-control abort nor a wrapped user-closure failure. Handlers never
+    // throw into user frames: the caller gets None and degrades.
     private var protocolFailure: ?Exception = None
     // Dispatch calls absorbed in an unexpected protocol state (a live
-    // non-holder actor reaching a dispatch, an exit without its Blocked
-    // enter, an absorb-marker exit while not Running) — impossible while
-    // the token protocol and the compilation boundary hold, so the count
-    // must stay zero; non-zero fails the iteration loudly via
-    // buildSchedule instead of silently corrupting the schedule.
+    // non-holder reaching a dispatch, an exit without its Blocked enter, an
+    // absorb-marker exit while not Running). Impossible while the token
+    // protocol and the compilation boundary hold: the count must stay zero.
     private var protocolViolations: Int64 = 0
 
     /**
      * The engine's exception policy for one region failure, called by the
      * dispatch route's catch (pctRoute in pct_dispatch.cj). Engine-control
-     * aborts rethrow — they must unwind user code to the actor boundary;
-     * a wrapped user-closure failure never reaches here (the route
-     * catches the PctUserClosureError marker first and unwraps it);
-     * everything else is a framework-internal failure: recorded into
-     * `protocolFailure` under the engine lock (a fresh region — routes
-     * are only entered from outside, so the failed region has already
-     * released) and surfaced by buildSchedule. The route returns None
-     * for the recorded case; the caller applies its degraded value (the
-     * ABI entries absorb it; the one lifecycle caller that must not
-     * degrade — childEnter's registration, via the spawn closure —
-     * rethrows through recordedFailure).
+     * aborts (the wait-for cycle abort, the external-wait rejection, the DPOR
+     * obstruction recovery) rethrow — they must unwind user code to the actor
+     * boundary; a wrapped user-closure failure never reaches here (the route
+     * unwraps the PctUserClosureError marker first). Everything else is
+     * recorded into `protocolFailure` under the engine lock (a fresh region:
+     * routes are entered only from outside, so the failed region has released)
+     * and surfaced by buildSchedule. The route returns None and the caller
+     * applies its degraded value — except childEnter's registration, which
+     * rethrows through recordedFailure.
      */
     internal func handleException(e: Exception): Unit {
         if (e is PctDeadlockError || e is ObstructionDetectedException || e is PctExternalWaitError) {
@@ -303,36 +180,31 @@ internal class PctCoordinator {
     }
 
     /**
-     * The recorded protocol failure, read under the engine lock (the
-     * spawn closure's childEnter rethrow — see runInitialActor).
+     * The recorded protocol failure, read under the engine lock.
      */
     internal func recordedFailure(): ?Exception {
         return pctOnLocked { => protocolFailure }
     }
 
     /**
-     * Whether `tid` is bound to one of this window's registered actors —
-     * the dispatch route's lock-free absorb filter (see
-     * pctActiveCoordForActor). Safe without the engine lock only for the
-     * CALLING thread's own tid (its registration is ordered ahead of its
-     * own dispatches — see PctActorTable's single-writer/program-order
-     * note); cross-thread or state-dependent queries must run inside an
-     * engine region.
+     * Whether `tid` is bound to a registered actor — the dispatch route's
+     * lock-free absorb filter (pctActiveCoordForActor). Safe without the engine
+     * lock only for the CALLING thread's own tid (its registration is ordered
+     * ahead of its own dispatches; see PctActorTable's
+     * single-writer/program-order note); cross-thread or state-dependent
+     * queries must run inside an engine region.
      */
     internal func isActorTid(tid: Int64): Bool {
         return table.tidToActor(tid).isSome()
     }
 
     /**
-     * Test support (same-module tests only — see stdx.concurrent_test_util
-     * and pctInjectProtocolFailureForTest): run one locked region that
-     * throws, so the tests can assert the wrapper records the failure,
-     * releases the lock, and the iteration fails loudly at buildSchedule
-     * instead of hanging. Not a general-purpose API.
+     * Test support only (same-module tests — see stdx.concurrent_test_util and
+     * pctInjectProtocolFailureForTest): run one locked region that throws, so
+     * tests can assert the route records the failure, releases the lock, and
+     * buildSchedule fails loudly.
      */
     internal func debugInjectProtocolFailure(message: String): Unit {
-        // The route's region wraps this; its catch records the throw
-        // (handleException) and the entry discards the None.
         throw Exception(message)
     }
 
@@ -349,11 +221,9 @@ internal class PctCoordinator {
             PctScheduler(seed: seed, pcpBudget: pcpBudget, pcpFireProb: pcpFireProb,
                 starvationThreshold: starvationThreshold, switchBound: switchBound, table: table)
         }
-        // Every actor registers dynamically and draws its rank at
-        // registration (the scheduler's drawSpawnRank, recorded in its
-        // Spawn event), so slots grow at registration (gates included)
-        // and the RNG stream is per-registration. actorCount is only
-        // the reported initial-actor count.
+        // Actors register dynamically and draw their rank there (in the Spawn
+        // event), so slots grow at registration and the RNG stream is
+        // per-registration; actorCount is only the reported initial count.
     }
 
     /**
@@ -368,32 +238,26 @@ internal class PctCoordinator {
     }
 
     /**
-     * Load a recorded schedule for replay. Returns 0 on success, -1 for an
-     * empty schedule, -2 for schedules containing Resume events (deadlock
-     * recovery depends on external wake timing and is not replayable),
-     * -3 for schedules marked deadlocked (a cycle abort unwound
-     * the actors mid-flight; the trailing decisions never happened).
-     * Call before spawning any thread.
+     * Load a recorded schedule for replay; call before spawning any thread.
+     * Returns 0 on success, -1 for an empty schedule, -2 for one containing
+     * Resume events (deadlock recovery depends on external wake timing and is
+     * not replayable), -3 for one marked deadlocked (a cycle abort unwound the
+     * actors mid-flight; the trailing decisions never happened).
      */
     internal func loadReplay(schedule: PCTSchedule): Int32 {
         return sched.loadReplay(schedule, actorCount)
     }
 
     /**
-     * Activate PCT for this coordinator: guard the binary's compilation
-     * contract and (advisory) the single-active-iteration invariant.
-     * Returns 0 on success, -1 if the binary was not compiled with
-     * --cj-pct (blocking inside actor operations would be invisible to
-     * the scheduler), -3 if a previous iteration is still active.
-     *
-     * The -3 check here is advisory only: a concurrent scenario run can
-     * slip between this check and the window's install step, so the
-     * authoritative, race-free guard is `pctInstallCurrentIteration`
-     * (pct_dispatch.cj), which serializes the check-and-set on the
-     * iteration guard. A run that loses that race fails its install
-     * loudly instead of silently overwriting the active-window reference
-     * (whose dispatches would then be tid-filtered into absorption — a
-     * near-empty "passing" schedule).
+     * Activate PCT for this coordinator. Returns 0 on success, -1 if the binary
+     * was not compiled with --cj-pct (blocking inside actor operations would be
+     * invisible to the scheduler), -3 if a previous iteration is still active.
+     * The -3 check is advisory only: a concurrent scenario run can slip between
+     * this check and the window's install step. The authoritative guard is
+     * `pctInstallCurrentIteration` (pct_dispatch.cj); the loser fails its
+     * install loudly instead of overwriting the active-window reference (whose
+     * dispatches would be tid-filtered into absorption — a near-empty "passing"
+     * run).
      */
     internal func activate(): Int32 {
         if (!pctInstrumentedBinary) {
@@ -406,11 +270,10 @@ internal class PctCoordinator {
     }
 
     /**
-     * The spawn authority check for the spawn-site brackets: user-code
-     * spawns come from the token holder — the only thread running user
-     * code inside the window. Anything else is a stray thread (a
-     * pre-window spawn whose body is still running); its spawns stay
-     * unmanaged. LOCK-FREE (the table's tid map is
+     * The spawn authority check for the spawn-site brackets: user-code spawns
+     * come from the token holder — the only thread running user code inside the
+     * window; anything else is a stray thread (a pre-window spawn still
+     * running) whose spawns stay unmanaged. LOCK-FREE (the table's tid map is
      * single-writer/program-order readable).
      */
     private func isSpawnAuthority(tid: Int64): Bool {
@@ -428,13 +291,11 @@ internal class PctCoordinator {
     }
 
     /**
-     * Actor operation boundary: a PCT decision point between consecutive
-     * operations (called by the runner's operation loop). The caller must be
-     * the token holder. May switch the token away and park the caller until
-     * it is granted again. A non-holder poll is a protocol violation:
-     * recorded (never thrown into the op loop, which would misclassify an
-     * engine failure as the operation's own result) and surfaced by
-     * buildSchedule.
+     * Actor operation boundary (the runner's operation loop): a PCT decision
+     * point that may switch the token away and park the caller until it is
+     * granted again. The caller must be the token holder; a non-holder poll is
+     * a protocol violation — recorded by the route, never thrown into the op
+     * loop (that would misread an engine failure as the op's result).
      */
     internal func poll(me: Int64, fromGrid!: Bool = false): Unit {
         throwIfAbortedLocked() // cycle abort: unwind at the op boundary
@@ -456,37 +317,30 @@ internal class PctCoordinator {
                 table.markGated(me)
                 transferLocked(to)
             } else if (fromGrid) {
-                // Fast-mode grid continue: the holder keeps the token and
-                // runs on — unless the scheduler's grid-continue streak
-                // trips the obstruction policy (see
-                // applyGridContinuePolicyLocked).
+            // Fast-mode grid continue: the holder keeps the token and runs on,
+            // unless the streak trips the obstruction policy (see below).
                 to = applyGridContinuePolicyLocked(me) // gates me on a yield
             }
         }
         if (to >= 0) {
             wake(to)
             table.park(me) // switch-out / fair-yield park until the token returns (the park owns its drain)
-            // Re-granted: holder == me again (the park's drain restored the
-            // region's hold; the route releases it when the body ends).
+            // Re-granted: holder == me again; the park's drain restored the
+            // hold.
         }
     }
 
     /**
-     * The fast-mode grid-continue policy (LOCK HELD on entry, called
-     * from poll): an unbroken run of consecutive grid polls means an
-     * operation is waiting for a frozen peer (not obstruction-free)
-     * and would livelock once the switch budget is spent — the
-     * scheduler counts the run (a deterministic function of the
-     * schedule, so replay re-triggers at the same decision) and
-     * applies the obstruction policy.
-     *
-     * Returns -1 when the holder keeps the token and runs on.
-     * Returns the grant target when the policy yielded the token: the
-     * voluntary fair-mode yield's transfer happened inside, and the caller
-     * wakes the target and parks outside the lock. Throws the obstruction
-     * exception that unwinds the obstructed operation to its per-op
-     * capture — the body's wrapper releases the lock (the actor's next
-     * coordinator entry must not deadlock on it).
+     * The fast-mode grid-continue policy (LOCK HELD, called from poll): an
+     * unbroken run of consecutive grid polls means an operation waits for a
+     * frozen peer and would livelock once the switch budget is spent, so the
+     * scheduler counts the run (deterministic: replay re-triggers at the same
+     * decision) and applies the obstruction policy. Returns -1 when the holder
+     * keeps the token, or the grant target when the policy yielded (the caller
+     * wakes it and parks outside the lock); or throws the obstruction
+     * exception, which unwinds the obstructed operation to its per-op capture
+     * (the body's wrapper then releases the lock, so the actor's next
+     * coordinator entry cannot deadlock on it).
      */
     private func applyGridContinuePolicyLocked(me: Int64): Int64 {
         match (sched.noteGridContinue(me)) {
@@ -498,19 +352,15 @@ internal class PctCoordinator {
     }
 
     /**
-     * Fine-grained grid point: a call to `pctGridDispatchRw`
-     * (made by the stdx.unittest.sync atomic wrappers after every atomic
-     * operation in --cj-pct-compiled
-     * code) reached the dispatcher, carrying the atomic object's identity (the
-     * sync key of the just-completed atomic operation — the scheduler's
-     * dependency bookkeeping; PCT ignores it) and its access class. Non-actor
-     * tids are absorbed (the grid fires for every thread in the process);
-     * `Finished` absorbs are expected (pooled-cjthread reuse); a registered
-     * non-holder actor is a protocol violation (counted loudly, like a
-     * sync-wrap absorb); otherwise the holder polls — the same decision core
-     * as an operation boundary, so grid decisions share the replay key space.
-     * In fair mode (starvation recovery) the grid point is instead a
-     * voluntary yield.
+     * Fine-grained grid point: `pctGridDispatchRw` (the stdx.unittest.sync
+     * atomic wrappers, after every atomic operation in --cj-pct-compiled code)
+     * with the atomic's identity (the sync key of the completed operation — the
+     * scheduler's dependency bookkeeping; PCT ignores it) and its access class.
+     * Non-actor tids are absorbed (the grid fires for every thread in the
+     * process), `Finished` absorbs are expected, and a registered non-holder
+     * actor is a protocol violation (counted loudly). Otherwise the holder
+     * polls — the same decision core as an operation boundary (shared replay
+     * key space); in fair mode it is a voluntary yield.
      */
     internal func onGridPointRw(key: Object, write: Bool): Unit {
         // LOCK HELD (the entry's route); the poll below runs in the same
@@ -524,37 +374,26 @@ internal class PctCoordinator {
             protocolViolations++
             return
         }
-        // The atomic's identity (with its access class) attaches to the
-        // segment this grid decision closes (the scheduler's noteSync
-        // stash; PCT: no-op).
         sched.noteSync(me, key,
             if (write) { PctSyncNoteKind.AtomicWrite } else { PctSyncNoteKind.AtomicRead })
         sched.noteGridPoint()
-        // The grid decision itself: poll may switch the token away (the
-        // park drains the region's hold) or throw the DPOR
-        // ThrowObstruction recovery — it must unwind user code (the
-        // obstructed operation ends as its per-op result; swallowing it
-        // here would leave the spinning poll loop running — the wall
-        // re-forms every starvationThreshold checks, forever).
+        // poll may switch the token away or throw the DPOR obstruction
+        // recovery, which must unwind user code (never swallow it here: the
+        // spinning poll loop would then run forever).
         poll(me, fromGrid: true)
     }
 
-    // ------------------------------------------------------------------
-    // Sync dispatch entry points (reached through the wrappers'
-    // pctSyncEnter/pctSyncExit brackets, on the traversing thread). They
-    // may allocate, take the engine lock and log, but MUST NOT
+    // Sync dispatch entry points (the wrappers' pctSyncEnter/pctSyncExit
+    // brackets). They may allocate, take the engine lock and log, but MUST NOT
     // throw; failures are recorded and surfaced by buildSchedule.
-    // ------------------------------------------------------------------
 
     /**
      * Sync wrap entry: the calling thread is about to enter a blocking sync
-     * intrinsic bracketed by the wrapper package (MCM wait, waitUntil's
-     * polling loop, the condition fallback). Non-actor tids are absorbed
-     * at the entry's route (pctActiveCoordForActor). For a registered
-     * actor this is a real block iff the actor is the current holder;
-     * anything else would be a protocol violation (impossible; counted
-     * loudly). The runtime park that follows happens inside the wrapped
-     * call; onSyncExit is the unblock. LOCK HELD (the entry's route).
+     * intrinsic bracketed by the wrapper package (MCM wait, waitUntil's polling
+     * loop, the condition fallback). A real block iff the actor is the current
+     * holder; anything else is a protocol violation (impossible; counted
+     * loudly). The runtime park that follows happens inside the wrapped call;
+     * onSyncExit is the unblock. LOCK HELD (the entry's route).
      */
     internal func onSyncEnter(tid: Int64): Unit {
         let me = table.tidToActor(tid) ?? return () // not a PCT actor (e.g. the main thread's sleep/future polls)
@@ -570,17 +409,14 @@ internal class PctCoordinator {
     }
 
     /**
-     * Sync wrap exit: the calling thread's real runtime park inside a
-     * wrapper bracket (MCM wait, waitUntil's polling loop, the condition
-     * fallback) completed. For a `Blocked` actor this is the unblock: it
-     * re-gates — parking on its gate semaphore (a Cangjie frame parked
-     * below the user's call — the same managed-frame shape the grid park
-     * verified) — or, after deadlock recovery, claims the token and
-     * returns without parking. `Finished` actors absorb silently
-     * (pooled-cjthread reuse); any other state is counted loudly. The
-     * future-wait gate has no exit (it is the only coordinator
-     * touchpoint of a mediated future wait, and external-owner waits are
-     * rejected before any park).
+     * Sync wrap exit: the thread's real runtime park inside a wrapper bracket
+     * completed. For a `Blocked` actor this is the unblock: it re-gates (parks
+     * on its gate in a managed frame below the user's call) or, after deadlock
+     * recovery, claims the token and returns without parking. `Finished`
+     * absorbs silently (pooled-cjthread reuse); any other state is counted
+     * loudly. The future-wait gate has no exit: it is the only touchpoint of a
+     * mediated future wait, and external-owner waits are rejected before any
+     * park.
      */
     internal func onSyncExit(tid: Int64): Unit {
         let me = table.tidToActor(tid) ?? return ()
@@ -589,11 +425,8 @@ internal class PctCoordinator {
             return
         }
         if (aborted) {
-            // cycle abort wave: this park (or the runtime park below
-            // it, resolving an owner's exceptional future) returned
-            // without a grant. Claim nothing, park nowhere — the
-            // caller's next coordinator entry throws to finish the
-            // unwind.
+            // cycle abort wave: this park returned without a grant — claim
+            // nothing; the caller's next coordinator entry throws.
             return
         }
         if (st != Blocked) {
@@ -613,68 +446,47 @@ internal class PctCoordinator {
     }
 
     /**
-     * An actor's operation boundary by thread identity — the
-     * runner's operation loop calls this from inside the actor body (the
-     * actor's slot is assigned at its child-entry registration, so the
-     * caller cannot know it; slot == actor.id for initial actors by the
-     * sequential spawn order, but this lookup states no such invariant).
-     * Unregistered threads (strays) are absorbed; everything else is
-     * `poll` on the caller's own slot.
+     * An actor's operation boundary by thread identity, called by the runner's
+     * operation loop from inside the actor body (the slot is assigned at
+     * child-entry registration, so the caller cannot know it). Unregistered
+     * threads (strays) are absorbed; the rest polls its slot.
      */
     internal func pollSelf(): Unit {
         poll(table.tidToActor(Thread.currentThread.id) ?? return ())
     }
 
-    // ------------------------------------------------------------------
-    // Mediated mutex/semaphore/condition traffic (called from the
-    // stdx.unittest.sync wrappers, which are precompiled WITHOUT --cj-pct
-    // and therefore dispatch explicitly). The inner std.sync primitive
-    // stays authoritative (the
-    // de-risking rule): the wrapper probes with tryLock/tryAcquire first,
-    // and only a failed probe reaches the coordinator, which owns the park
-    // and the wake decision.
-    // ------------------------------------------------------------------
+    // Mediated mutex/semaphore/condition traffic, called from the
+    // stdx.unittest.sync wrappers (precompiled WITHOUT --cj-pct, so they
+    // dispatch explicitly). The inner std.sync primitive stays authoritative
+    // (the de-risking rule): the wrapper probes with tryLock/tryAcquire first;
+    // only a failed probe reaches the coordinator (park and wake).
 
     /**
-     * A contended acquire by an actor: park on the coordinator gate, keyed
-     * by the wrapper object, until the releaser's flip and a token grant
-     * make the primitive available; then retry the probe. The probe runs
-     * inside the engine region, after the Waiting registration — that
-     * ordering closes the lost-wakeup race: a release that landed between
-     * the wrapper's failed try-probe and this registration either still
-     * holds the lock (probe fails again, we park, the NEXT release flips
-     * us) or has completed (probe succeeds here, we proceed without ever
-     * parking — silent, no events). A successful probe also records the
-     * hold (the cycle abort's wait-for graph); `semantics` says how the key's
-     * holders block future waiters (see PctAcquireSemantics).
+     * A contended acquire by an actor: park on the coordinator gate, keyed by
+     * the wrapper object, until the releaser's flip and a token grant make the
+     * primitive available; then retry the probe. The probe runs inside the
+     * engine region after the Waiting registration, which closes the
+     * lost-wakeup race with a release landing in between (it either still holds
+     * the lock: park, the NEXT release flips us; or has completed: the probe
+     * succeeds, no park, no event). `semantics` says how the key's holders
+     * block future waiters (see PctAcquireSemantics).
      *
-     * The caller (the wrapper) falls back to the plain bracketed runtime
-     * park when this returns false: non-actor threads and binaries without
-     * an active coordinator. A granted waiter whose retry probe fails (a
-     * non-actor thread acquired in between — the documented mixed-traffic
-     * barging limitation) simply re-Waits — the loop re-registers and
-     * re-probes under the lock each time.
+     * False sends the wrapper to its plain bracketed runtime park (non-actor
+     * threads, binaries without an active coordinator); a granted waiter whose
+     * retry probe fails (a non-actor thread barged in — the mixed-traffic
+     * limitation) re-Waits.
      *
-     * The probe is user code (the wrapper's try operation) and may throw
-     * (e.g. a semaphore amount out of the permitted range). Such a failure
-     * is the actor's own, not an engine dispatch failure: the wait
-     * registration is undone, the engine lock released, and the
-     * exception re-thrown so it unwinds the actor's operation (surfacing
-     * as that operation's recorded result) while the coordinator stays
-     * consistent for every later dispatch.
+     * The probe is user code and may throw (e.g. a semaphore amount out of
+     * range): that failure is the actor's own — the registration is undone and
+     * the exception re-thrown wrapped in PctUserClosureError.
      */
     internal func medAcquire(key: Object, probe: () -> Bool, semantics: PctAcquireSemantics): Bool { // cjlint-ignore !G.FUN.01 single cohesive algorithm block; splitting it would scatter the invariant across helpers without simplifying any step
         // LOCK HELD (the entry's route); the non-actor absorb filter
         // already ran at the entry (pctMedAcquire).
         let me = table.tidToActor(Thread.currentThread.id) ?? return false // not a PCT actor: the wrapper's fallback applies
         let edgeKind = graph.edgeKindFor(semantics) // cjlint-ignore !G.VAR.02 the variable threads state across loop/algorithm iterations (accumulator or framework context); narrowing its scope would change semantics
-        // Every acquire attempt notes the key (uncontended acquires
-        // are silent — no decision — so the key rides the CURRENT
-        // segment's pending set; two segments touching the same lock
-        // are dependent however the lock traffic resolved). Inside
-        // the lock: the scheduler's state is engine-lock-guarded
-        // (every other sched access runs under it), so an unlocked
-        // note here would be the one unsynchronized writer.
+        // Every acquire attempt notes the key — uncontended acquires are silent
+        // — so two segments touching the same lock are dependent.
         sched.noteSync(me, key, PctSyncNoteKind.Acquire)
         while (true) {
             if (table.isFinished(me)) {
@@ -690,59 +502,44 @@ internal class PctCoordinator {
             table.markWaiting(me, key, edgeKind)
             var probeOk = false
             try {
-                // The probe is user code (the wrapper's try operation):
-                // its failure is the actor's own — the wrap makes it
-                // travel past the protocol-failure record (nested
-                // regions rethrow the marker verbatim; the route
-                // unwraps it). The pre-registration state is restored
-                // first (the actor keeps the token — no transfer
-                // happened).
+                // The probe's own failure: restore the pre-registration state
+                // (the actor keeps the token) and re-throw wrapped.
                 probeOk = probe()
             } catch (e: Exception) {
                 table.markRunning(me)
                 throw PctUserClosureError(e)
             }
             if (probeOk) {
-                // The primitive became available since the wrapper's
-                // try-probe: take it and keep running (no event).
+                // Available since the wrapper's try-probe: take it, no event.
                 table.markRunning(me)
                 graph.holderAdd(key, me) // cycle abort: track the hold
-                // The successful acquire belongs to THIS segment (the
-                // attempt note above may have landed in an earlier,
-                // parked segment — the race reporter's acquire side).
+                // The success belongs to THIS segment, not an earlier parked
+                // one.
                 sched.noteSync(me, key, PctSyncNoteKind.Acquire)
                 return true
             }
-            // A cycle abort throws from here — the region's unwind
-            // releases the engine lock.
+            // A cycle abort throws from here; the unwind releases the lock.
             sched.noteSync(me, key, PctSyncNoteKind.Acquire) // the contended park's key (segment close)
             let wakeTarget = parkDecisionLocked(me)
             if (wakeTarget >= 0) {
                 wake(wakeTarget)
             }
             table.park(me) // mediated park: gated until the releaser's flip + a grant (the park owns its drain)
-            // Granted: holder == me again (a cycle abort wave instead
-            // opens the gate without a grant — the loop top's abort
-            // check throws then). The grant followed a flip, so the
-            // primitive was released; the under-lock probe retries
-            // (the park's drain restored the region's hold).
+            // Granted: holder == me again (an abort wave instead opens the gate
+            // without a grant — the loop top's abort check throws).
         }
         return false // unreachable: the loop exits only via return
     }
 
     /**
-     * A PCT actor's virtual sleep (the compiler reroutes the SLEEP
-     * intrinsic to pctSleep, which lands here): arm a virtual timer on a
-     * per-sleep private key (nothing but the timer can flip it) and park
-     * on the coordinator gate — the sleep never touches wall time, and
-     * its expiry is the Timer event, a deterministic scheduling decision.
-     * Since virtual time advances only at quiescence, a sleep does not
-     * delay runnable peers: it parks, and the clock reaches the deadline
-     * exactly when nothing else can happen. Returns true when handled
-     * (the sleep completed); false when the caller must take the real
-     * sleep (non-actor thread — its sleeps are none of the schedule's
-     * business). `nanos` of Int64.Max is a forever sleep: no timer, and
-     * the park strands at quiescence like any untimed wait.
+     * A PCT actor's virtual sleep (the compiler reroutes SLEEP to pctSleep,
+     * which lands here): arm a virtual timer on a per-sleep private key
+     * (nothing but the timer can flip it) and park on the coordinator gate — no
+     * wall time; the expiry is the Timer event, a deterministic decision.
+     * Virtual time advances only at quiescence, so a sleep never delays
+     * runnable peers. Returns true when handled; false when the caller must
+     * take the real sleep (a non-actor thread). `nanos` of Int64.Max is a
+     * forever sleep: no timer, and the park strands at quiescence.
      */
     internal func medSleep(nanos: Int64): Bool {
         // LOCK HELD (the entry's route); the non-actor absorb filter
@@ -763,8 +560,7 @@ internal class PctCoordinator {
             wake(wakeTarget)
         }
         table.park(me) // the virtual sleep park (the park owns its drain)
-        // Woken: the timer fired (or a cycle abort wave opened the
-        // gate without a grant — the check below throws).
+            // Woken by the timer, or by an abort wave (the check throws).
         throwIfAbortedLocked()
         if (table.timerFiredOf(me)) {
             table.setTimerFired(me, false)
@@ -773,45 +569,34 @@ internal class PctCoordinator {
     }
 
     /**
-     * The future-wait mediation gate — the single pre-intrinsic entry of
-     * the mediated future wait (the gate has no exit; this call is the
-     * only coordinator touchpoint): carries the future object and the
-     * wait's timeout (Int64 nanoseconds; Int64.Max — `Future.get()`).
-     * When reached, it mediates the wait if the future has a live
-     * registered child owner — parks on the coordinator gate (arming a
-     * virtual timer for a finite timeout, the expiry the Timer event, a
-     * scheduling decision) and returns the budget the wrapped intrinsic
-     * may still consume: 1ns (never 0 — some waitqueue paths
-     * special-case zero) when the park ended by a fired timer, the full
-     * timeout otherwise (the future is complete by construction — the
-     * only flip path is the owner's childExit — so the intrinsic
-     * returns without parking). A future with no live registered owner
-     * is REJECTED: no flip source exists, so the join can never be
-     * mediated — the failure is recorded as the iteration's protocol
-     * failure (surfaced by buildSchedule even if user code catches the
-     * throw) and the error unwinds the actor. Non-actors and
-     * no-scenario callers pass the timeout through unchanged. A
-     * retained engine-side entry, currently unreachable: the compiler
-     * emits no future-wait gate.
-     * (Cycle abort wave: the park returns WITHOUT a grant — pass the
-     * full budget and let the wrapped intrinsic resolve against the
-     * owner's completing future; the next coordinator entry throws.)
+     * The future-wait mediation gate — the only coordinator touchpoint of a
+     * mediated future wait (it has no exit): carries the future object and the
+     * wait's timeout (Int64 nanoseconds; Int64.Max — `Future.get()`). With a
+     * live registered child owner the wait is mediated: park on the coordinator
+     * gate (a virtual timer for a finite timeout; its expiry is the Timer
+     * event) and return the budget the wrapped intrinsic may still consume: 1ns
+     * after a fired timer (never 0 — some waitqueue paths special-case zero),
+     * the full timeout otherwise (the future is complete by construction — the
+     * only flip path is the owner's childExit — so the intrinsic returns
+     * without parking). A future with no live registered owner is REJECTED (see
+     * PctExternalWaitError). Non-actors and no-scenario callers pass the
+     * timeout through unchanged. Retained engine-side entry, currently
+     * unreachable. Cycle abort wave: the park returns WITHOUT a grant — pass
+     * the full budget and let the intrinsic resolve against the owner's
+     * completing future; the next coordinator entry throws.
      */
     internal func futureGate(tid: Int64, f: Object, timeout: Int64): Int64 { // cjlint-ignore !G.FUN.01 single cohesive algorithm block; splitting it would scatter the invariant across helpers without simplifying any step
         // LOCK HELD (the entry's route); the non-actor absorb filter
         // already ran at the entry (pctFutureGate).
         let me = table.tidToActor(tid) ?? return timeout // not a PCT actor (e.g. the main thread's future polls)
         throwIfAbortedLocked() // cycle abort: unwind before any park
-        // Ownership first: the actionable diagnostic wins over the
-        // token anomaly below. In the retained handshake a managed
-        // child registers before its spawner proceeds and get()
-        // pre-checks completion, so a future with no live registered
-        // owner here is exactly the genuinely-external class.
+        // Ownership first: the actionable diagnostic wins over the token
+        // anomaly below (a managed child registers before its spawner).
         if (table.liveChildOwner(f).isNone()) {
             let err = PctExternalWaitError(
                 "PCT protocol violation: actor #${me} waited on a future owned outside the scenario " +
                 "(uninstrumented spawn or stray thread); joins in a PCT scenario must target " +
-                "futures spawned inside the scenario")
+                "futures spawned inside the scenario.")
             protocolFailure = err // surfaced by buildSchedule even if user code catches the throw
             throw err
         }
@@ -820,9 +605,7 @@ internal class PctCoordinator {
             return timeout
         }
         if (timeout != Int64.Max) {
-            // A finite timed join on a live child: the deadline is
-            // a virtual one — arm the timer so the expiry is a
-            // scheduling decision, not a wall-clock wake.
+            // A virtual deadline: the expiry is a decision, not a wall clock.
             sched.armTimer(me, f, timeout)
         }
         sched.noteSync(me, f, PctSyncNoteKind.Acquire) // the joined future's key (DPOR segments)
@@ -836,10 +619,7 @@ internal class PctCoordinator {
             table.setTimerFired(me, false)
         }
         if (!firedNow) {
-            // The completed join (the join edge's acquire side): the
-            // future completed — the note lands in the segment holding
-            // the wait's return. Timed-out joins note nothing (their
-            // budgeted wait is deliberately racy user code).
+            // The join edge's acquire side; a timed-out join notes nothing.
             sched.noteSync(me, f, PctSyncNoteKind.Acquire)
         }
         if (firedNow) {
@@ -849,17 +629,16 @@ internal class PctCoordinator {
     }
 
     /**
-     * An unlock/release/notify with mediated waiters on `key` (called by the
-     * wrappers AFTER the inner operation, so the primitive is genuinely
-     * available when the flipped waiters retry). Flips up to `maxFlips`
-     * waiters (a notify flips a single one). Actor releaser: the yield
-     * point of locked decision 1 — waiters flip to Gated, the releaser
-     * itself becomes Gated, and the pick grants the token (possibly back
-     * to the releaser; unlocks without waiters stay silent). Non-actor
-     * releaser: flip only, plus a stranded-token grant (the drainActors
-     * precedent) so a recorded deadlock can recover; that revival is
-     * wall-clock-timed, so it logs a Resume event and marks the schedule
-     * non-replayable, exactly like a timed-wait expiry.
+     * An unlock/release/notify with mediated waiters on `key`, called by the
+     * wrappers AFTER the inner operation (so the primitive is genuinely
+     * available when the flipped waiters retry); flips up to `maxFlips` waiters
+     * (a notify flips a single one). Actor releaser: the yield point of locked
+     * decision 1 — waiters and releaser all become Gated, and the pick grants
+     * the token (possibly back to the releaser; unlocks without waiters stay
+     * silent). Non-actor releaser: flip only, plus a stranded-token grant (the
+     * drainActors precedent) so a recorded deadlock can recover —
+     * wall-clock-timed, so it logs a Resume event and makes the schedule
+     * non-replayable, like a timed-wait expiry.
      */
     internal func medRelease(key: Object, kind: PctEventKind, maxFlips!: Int64 = Int64.Max): Unit {
         // LOCK HELD (the entry's route). The entry deliberately does NOT
@@ -872,10 +651,8 @@ internal class PctCoordinator {
             return
         }
         if (meOpt.isNone()) {
-            // Non-actor releaser (a thread outside the schedule):
-            // forget the key's tracked holders (sound — releases from
-            // unmanaged threads cannot be attributed to an actor, and
-            // a forgotten holder only misses cycles, never fakes one).
+            // Non-actor releaser: forget the key's holders — sound: a forgotten
+            // holder only misses cycles, never fakes one.
             graph.holderClear(key)
             let flipped = table.flipWaiting(key, max: maxFlips)
             if (flipped > 0 && holder == -1) {
@@ -898,50 +675,39 @@ internal class PctCoordinator {
             return
         }
         graph.holderRemove(key, me) // cycle abort: one (counted) hold dropped
-        // Every release notes the key (a flipless release is silent —
-        // no decision — so the key rides the current segment; see
-        // medAcquire's matching note).
+        // Every release notes the key: a flipless release is no decision.
         sched.noteSync(me, key, PctSyncNoteKind.Release)
         let to = handleUnlockEventLocked(me, key, kind, maxFlips: maxFlips)
         if (to >= 0 && to != me) {
             wake(to)
             table.park(me) // yield park until the token returns (the park owns its drain)
         }
-        // to == me (the releaser won its own yield pick) or -1 (no
-        // waiters): keep running.
+        // to == me (won its own yield pick) or -1 (no waiters): keep running.
     }
 
     /**
      * The mediated condition-wait protocol (an actor's
-     * `Monitor.wait`/`Condition.wait`, timed or untimed): release the
-     * inner lock, park on the coordinator gate keyed by the condition,
-     * then Mesa re-acquire.
+     * `Monitor.wait`/`Condition.wait`, timed or untimed): release the inner
+     * lock, park on the coordinator gate keyed by the condition, then Mesa
+     * re-acquire — one merged decision. `release` (one lock level: a
+     * lock-depth-one protocol) runs in the engine region after the actor
+     * checks; the lock's own mediated waiters flip silently (their eligibility
+     * IS the release; no Unlock event — the park decision subsumes the
+     * handoff); the waiter registers Waiting on `condKey` and parks. A finite
+     * `timeout` (virtual time) arms a timer at entry, firing at quiescence (the
+     * Timer event), never by wall clock. Notified or timed out alike (Mesa
+     * semantics: the wait returns holding the lock either way), the waiter
+     * re-acquires the inner lock through medAcquire (`probe`, the owner lock's
+     * try operation; a contended re-acquire parks keyed by `lockKey` — the
+     * two-stage Mesa re-wait).
      *
-     * The whole wait is one merged decision: `release` (the inner lock
-     * release, one level — condition waits are a lock-depth-one protocol)
-     * runs in the engine region after the actor checks, the region's
-     * own mediated waiters flip silently (their eligibility IS the release;
-     * no Unlock event fires — the wait's park decision subsumes the
-     * handoff), and the waiter registers Waiting on `condKey` and parks.
-     * A finite `timeout` (virtual time) arms a timer at the wait's entry:
-     * the expiry fires at quiescence (the Timer event) and the waiter
-     * wakes timed-out — never by wall clock. On a notify-side grant it
-     * re-acquires the inner lock through the mediated acquire protocol
-     * (`probe`, the owner lock's try operation; a contended re-acquire
-     * parks keyed by `lockKey` — the two-stage Mesa re-wait); a timed-out
-     * waiter re-acquires the same way (Mesa semantics: the wait returns
-     * holding the lock either way). Returns Some(true) when the wait
-     * completed by a notify, Some(false) when it timed out (the lock is
-     * re-held in both cases), and None when the caller must fall back to
-     * the plain bracketed runtime wait (non-actor thread, pooled reuse).
+     * Returns Some(true) when completed by a notify, Some(false) when timed
+     * out, and None when the caller must fall back to the plain bracketed
+     * runtime wait (non-actor thread, pooled reuse).
      *
-     * The `release` and `probe` closures are user code (the wrapper's
-     * inner lock operations) and may throw (e.g. a condition wait without
-     * holding the owner lock). Such a failure is the actor's own, not an
-     * engine dispatch failure: the engine lock is released (no state
-     * has been mutated before the release runs) and the exception is
-     * re-thrown so it unwinds the actor's operation, while the coordinator
-     * stays consistent for every later dispatch.
+     * `release` and `probe` are user code and may throw (e.g. a condition wait
+     * without holding the owner lock): the failure is the actor's own — nothing
+     * is mutated before the release runs, and it is re-thrown wrapped.
      */
     internal func medCondWait(condKey: Object, lockKey: Object, release: () -> Unit, probe: () -> Bool, // cjlint-ignore !G.FUN.01 single cohesive algorithm block; splitting it would scatter the invariant across helpers without simplifying any step
         timeout!: Duration = Duration.Max): ?Bool {
@@ -958,11 +724,6 @@ internal class PctCoordinator {
             protocolViolations++
             return None
         }
-        // The inner release is user code (the wrapper's lock
-        // operation): its failure is the actor's own — the wrap makes
-        // it travel past the protocol-failure record (the route
-        // unwraps it). Nothing has been mutated yet, so re-throwing
-        // leaves the coordinator consistent.
         try {
             release()
         } catch (e: Exception) {
@@ -971,9 +732,7 @@ internal class PctCoordinator {
         graph.holderRemove(lockKey, me) // cycle abort: the one-level hold drop
         table.flipWaiting(lockKey) // silent: the park decision below subsumes this handoff
         sched.armTimer(me, condKey, pctDurationNanos(timeout))
-        // The wait's park decision closes a segment touching both
-        // keys: the condition it parks on (an acquire — the wait) and
-        // the lock it released (Mesa).
+        // The park decision closes a segment touching both keys.
         sched.noteSync(me, condKey, PctSyncNoteKind.Acquire)
         sched.noteSync(me, lockKey, PctSyncNoteKind.Release)
         let wakeTarget = handleParkEventLocked(me, condKey) // edge: NoEdge (a condition wait)
@@ -981,44 +740,29 @@ internal class PctCoordinator {
             wake(wakeTarget)
         }
         table.park(me) // mediated condition park, timer-fired or notified (the park owns its drain)
-        // Woken: a notify-side flip and grant, or a virtual timer fire
-        // (or a cycle abort wave — the re-acquire's entry check
-        // throws to finish the unwind). Distinguish by the fired
-        // marker before the Mesa re-acquire.
+        // Woken by a notify-side grant, a timer fire, or a cycle abort wave
+        // (the re-acquire's entry check throws). Read the fired marker first.
         var timedOut = false
         if (table.timerFiredOf(me)) {
             table.setTimerFired(me, false)
             timedOut = true
         }
-        // Mesa re-acquire, possibly via a second, lock-keyed mediated
-        // wait — for the timed-out path too (the wait returns holding
-        // the lock either way). medAcquire is a plain nested call in
-        // the SAME region (its park drains the region's hold and
-        // restores it), so a user-closure failure or an abort from the
-        // re-acquire unwinds through the route's classification
-        // directly.
+        // Mesa re-acquire: a plain nested call in the SAME region.
         let reAcquired = medAcquire(lockKey, probe, PctAcquireSemantics.Exclusive)
         if (!reAcquired) {
             return None
         }
         if (!timedOut) {
-            // The completed condition wait (the notify edge's acquire
-            // side): the note lands in the segment containing the wait
-            // return. Timed-out waits note nothing — no notify edge
-            // exists for them.
+            // The notify edge's acquire side (a timed-out wait has none).
             sched.noteSync(me, condKey, PctSyncNoteKind.Acquire)
         }
         return Some(!timedOut)
     }
 
-    // The mediated unlock/release/notify yield decision. Flips the
-    // waiters on `key` (up to `maxFlips`: a notify flips a single waiter),
-    // gates the releaser, and asks the scheduler for the yield decision
-    // (the pick among all Gated — the flipped waiters and the releaser
-    // alike, a priority pick, not first-waker). LOCK HELD; returns the
-    // grant target (>= 0; may be `me`), or -1 when nothing flipped or
-    // the pick found nobody (silent unlock: the releaser keeps running
-    // and nothing is logged).
+    // The mediated unlock/release/notify yield decision: flip up to `maxFlips`
+    // waiters on `key`, gate the releaser, and let the scheduler pick among all
+    // Gated actors (a priority pick, not first-waker). LOCK HELD; returns the
+    // grant target (may be `me`) or -1 (a silent unlock).
     private func handleUnlockEventLocked(me: Int64, key: Object, kind: PctEventKind, maxFlips!: Int64 = Int64.Max): Int64 {
         if (table.flipWaiting(key, max: maxFlips) == 0) {
             return -1
@@ -1036,33 +780,16 @@ internal class PctCoordinator {
         }
     }
 
-    // ------------------------------------------------------------------
-    // Dynamic actors: one entry pair
-    // (childEnter/childExit) distinguished by the join identity —
-    // None for the initial actors (the runner's internal call sites),
-    // Some(future) for future-identified children. Both register
-    // through the same core (claimSlotLocked): the spawn decision (slot
-    // + rank) is drawn at registration, and the runner waits on the
-    // registered count after each initial spawn — which is what makes
-    // the Spawn event stream deterministic and replayable. Some(ident)
-    // registers against the spawn-site expectation (the stray filter:
-    // unmatched threads absorb) and flips joiners at exit; None
-    // registers unconditionally (a call site the runner owns,
-    // unreachable for strays) with no join identity and no flip — a
-    // retained route with no producer today (the compiler emits no
-    // spawn interception, so no future-identified child ever registers).
-    // ------------------------------------------------------------------
+    // Dynamic actors: one entry pair (childEnter/childExit) distinguished by
+    // the join identity — None for the runner's initial actors, Some(future)
+    // for future-identified children, a retained route with no producer today
+    // (the compiler emits no spawn interception; see pct_children.cj).
 
-    /** Spawn-site bracket: record the expectation (spawning thread).
-     * Retained engine-side entry; currently unreachable (no producer). */
+    /** Spawn-site bracket: record the expectation (retained, no producer). */
     internal func onSpawnSiteBefore(ident: Object, tid: Int64): Unit {
-        // A plain engine region (no route — nothing dispatches here
-        // yet); an abort rethrows through pctOnLocked's finally.
-        // Authority-gated: inside a window only the token holder
-        // (the only thread running user code) executes the
-        // spawn-site machinery; anything else is a stray thread (a
-        // pre-window spawn whose body is running user code) — absorb,
-        // and its whole subtree stays unmanaged.
+        // A plain engine region (no route — nothing dispatches here yet); an
+        // abort rethrows through pctOnLocked's finally. Only the token holder
+        // runs the spawn-site machinery; strays are absorbed, unmanaged.
         if (!isSpawnAuthority(tid)) {
             return
         }
@@ -1072,17 +799,14 @@ internal class PctCoordinator {
         }
     }
 
-    /** Spawn-site bracket: bounded wait for the child's registration.
-     * Retained engine-side entry; currently unreachable (no producer). */
+    /** Spawn-site bracket: wait for the registration. Retained, unreachable. */
     internal func onSpawnSiteAfter(tid: Int64): Unit {
         try {
             if (!isSpawnAuthority(tid)) {
                 return
             }
-            // Wait until the expectation is consumed (the child registered
-            // and parked). Registration needs no token, so this park cannot
-            // deadlock; the bound covers thread-start failures, which
-            // surface as a protocol failure here.
+            // Registration needs no token, so this cannot deadlock; the bound
+            // covers thread-start failures (a protocol failure).
             if (!registrar.awaitRegistration()) {
                 pctOnLocked { =>
                     protocolFailure = Exception(
@@ -1096,22 +820,18 @@ internal class PctCoordinator {
     }
 
     /**
-     * Child prologue (on the child's thread): register as a dynamic actor
-     * and park at the registration gate until the first grant. `ident` is
-     * the child's join identity, and it selects the route:
-     *  - Some(future) — the future-identified route (retained; no
-     *    producer today — the compiler emits no spawn interception):
-     *    matched against the spawn-site expectation; unmatched (stray)
-     *    threads absorb and run unmanaged, exactly like spawns in
-     *    uninstrumented code. The future is recorded as the slot's join
-     *    identity (what mediated joiners wait on).
-     *  - None — the runner's initial actors: no expectation to match (the
-     *    runner owns these call sites; only its closures pass None), so
-     *    registration is unconditional and the slot carries no join
-     *    identity (an initial actor's future never escapes the runner).
-     * The runner waits for each registration (awaitRegisteredActors)
-     * before its next spawn, so the Spawn order stays its sequential
-     * spawn order.
+     * Child prologue (on the child's thread): register as a dynamic actor and
+     * park at the registration gate until the first grant. `ident`, the child's
+     * join identity, selects the route:
+     *  - Some(future): the future-identified route (retained; no producer
+     *    today) — matched against the spawn-site expectation (unmatched strays
+     *    absorb and run unmanaged); the future becomes the slot's join identity
+     *    for mediated joiners.
+     *  - None: the runner's initial actors (only its closures pass None) — no
+     *    expectation, unconditional registration, no join identity.
+     * Both draw the spawn decision (slot + rank) at registration, and the
+     * runner waits for each registration before its next spawn, so the Spawn
+     * event stream equals its sequential spawn order (replayable).
      */
     internal func childEnter(ident: ?Object, tid: Int64): Unit {
         // LOCK HELD (the spawn closure's route). A recorded registration
@@ -1131,25 +851,20 @@ internal class PctCoordinator {
             // token grant.
             registrar.clearExpectation()
         }
-        // The spawn registration decision (replay binds the recorded
-        // slot and priority rank; a missing Spawn event means the code
-        // spawned where the recorded schedule did not — the scheduler
-        // diverges and the registration continues in record mode).
+        // The spawn registration decision: replay binds the recorded slot and
+        // rank; a missing Spawn event diverges (recording continues).
         let d = sched.spawnDecision()
         claimSlotLocked(d, tid, ident)
-        // The spawn happens-before edge's spawner side: the token
-        // holder's in-progress segment contains the spawn site (-1 for
-        // the runner's initial actors; PCT: no-op).
+        // The spawn happens-before edge's spawner side (-1 for the runner's
+        // initial actors; PCT: no-op).
         sched.childRegistered(d.slot, table.runningSlot())
-        // The registration tail: the waiting spawner is released in a
-        // drained section (notifyRegistered takes spawnMonitor, and the
-        // registrar's waits take the engine lock while holding
-        // spawnMonitor — the documented spawnMonitor -> engine lock
-        // order, which a notify under the engine lock would invert),
-        // then the registration park until the first grant (the park
-        // owns its own drain; the park cannot deadlock — registration
-        // needs no token), then the abort check (a cycle abort wave
-        // opened the gate without a grant, so the body must never run).
+        // The registration tail: release the spawner in a drained section —
+        // notifyRegistered takes spawnMonitor, and the registrar's waits take
+        // the engine lock while holding it (spawnMonitor -> engine lock, the
+        // documented order, which a notify under the engine lock would invert);
+        // then the registration park (token-free, cannot deadlock); then the
+        // abort check (an abort wave opens the gate without a grant: the body
+        // must never run).
         pctWithTemporarilyUnlocked { =>
             registrar.notifyRegistered()
         }
@@ -1159,21 +874,15 @@ internal class PctCoordinator {
     }
 
     /**
-     * The shared registration core (LOCK HELD): grow the table for the
-     * decision's slot, clear a pooled-cjthread predecessor's tid, claim
-     * and gate the slot, apply the spawn rank, and count the actor.
-     * `ident` is the child's join identity (its own future, what
-     * mediated joiners wait on) — None for the runner's initial actors,
-     * whose futures never escape the runner and therefore carry no join
-     * identity at all.
+     * The shared registration core (LOCK HELD): grow the table for the slot,
+     * clear a pooled-cjthread predecessor's tid, claim and gate the slot, apply
+     * the spawn rank, and count the actor.
      */
     private func claimSlotLocked(d: PctSpawnDecision, tid: Int64, ident: ?Object): Unit {
         let slot = d.slot
         table.ensureSlot(slot)
-        // Pooled-cjthread reuse: this tid may have belonged to a
-        // Finished predecessor — the table clears it and records the
-        // tid (a live actor can never share a tid with this child; a
-        // live predecessor is a protocol violation).
+        // Pooled-cjthread reuse: this tid may have belonged to a Finished
+        // predecessor; a collision with a live actor is a protocol failure.
         if (table.claimTid(slot, tid) >= 0) {
             protocolFailure = Exception(
                 "PCT protocol violation: spawn registration tid collision with a live actor")
@@ -1188,31 +897,23 @@ internal class PctCoordinator {
     }
 
     /**
-     * Child epilogue (finally, on the child's thread): mark the dynamic
-     * actor Finished and transfer the token. Never-registered tids absorb
-     * (window closed, or the wrapper ran as a no-op stray). `ident` is
-     * the child's join identity, selecting the route like childEnter's:
-     * Some(future) is the future-identified route (retained; no producer
-     * today); None is the runner's initial actors, whose futures never
-     * escape the
-     * runner (no one can be mediated-waiting on them), so the joiner
-     * flip is skipped and the exit always logs Done, never Complete. If
-     * the API ever exposes initial futures, a join takes the documented
-     * unmediated fallback (Deadlock + Resume, non-replayable) — loud,
-     * not silent.
+     * Child epilogue (finally, on the child's thread): mark the dynamic actor
+     * Finished and transfer the token. Never-registered tids absorb. `ident`
+     * selects the route like childEnter's: Some(future) is the
+     * future-identified route (retained; no producer today); None is the
+     * runner's initial actors, whose futures never escape the runner (so nobody
+     * can be mediated-waiting on them): the joiner flip is skipped and the exit
+     * logs Done, never Complete (if the API ever exposes them, a join takes the
+     * unmediated Deadlock + Resume fallback — non-replayable, but loud).
      *
-     * The drain signal is the EXIT CALLER's tail (runInitialActor, after
-     * its route): it must never run under the engine lock — see
-     * signalDrain. A future producer for the Some route must follow the
-     * same shape (route the body, signal after).
+     * The drain signal is the EXIT CALLER's tail (runInitialActor, after its
+     * route), never under the engine lock — see signalDrain; a future producer
+     * for the Some route must follow the same shape.
      *
-     * Mediated completion (the Some route): Future.execute completed
-     * the future (result set, notifyAll fired) BEFORE this finally, so
-     * every actor Waiting on it can be flipped to Gated right here,
-     * under the lock, BEFORE the Done/Complete pick — the flip and the
-     * pick are one atomic decision, the joiners compete for the very
-     * next grant, and no runtime wake can race the schedule. Exits that
-     * flipped someone log `Complete` instead of `Done`.
+     * Mediated completion (the Some route): Future.execute completed the future
+     * BEFORE this finally, so every Waiting joiner is flipped to Gated here,
+     * under the lock, BEFORE the Done/Complete pick — one atomic decision; no
+     * runtime wake can race the schedule.
      */
     internal func childExit(ident: ?Object, tid: Int64): Unit {
         // LOCK HELD (the spawn closure's route). The drain signal does
@@ -1223,18 +924,14 @@ internal class PctCoordinator {
         if (table.isFinished(me)) {
             return
         }
-        // cycle abort: skip the joiner flip (the wave already woke
-        // every waiter) and let finishLocked's abort branch complete
-        // the exit silently.
+        // cycle abort: no joiner flip (the wave already woke every waiter).
         var flipped = false
         if (let Some(id) <- ident) {
             if (!aborted) {
                 flipped = table.flipWaiting(id) > 0
             }
-            // The exit's decision closes a segment keyed by the child's
-            // future identity (mediated joiners wait on it; the key is
-            // harmless when nobody joined). A Release: the completion
-            // is the join edge's release side.
+            // The exit's decision closes a segment keyed by the child's future
+            // identity: a Release (the join edge's release side).
             sched.noteSync(me, id, PctSyncNoteKind.Release)
         }
         let to = finishLocked(me, completedWaiters: flipped)
@@ -1244,17 +941,13 @@ internal class PctCoordinator {
     }
 
     /**
-     * The runner's bounded wait for the initial actor it just spawned:
-     * NOT routed — the registrar's bounded waits (spawnMonitor) must run
-     * without the engine lock held, or the registering child's own route
-     * could never take it (a 10s stall, then a spurious protocol
-     * failure); the registrar's predicate checks take the engine lock
-     * themselves in brief pctOnLocked pairs.
-     * registration is token-free (the child parks at its registration
-     * gate), so this cannot deadlock; the bound covers thread-start
-     * failures, which surface as a protocol failure. One wait per spawn
-     * keeps registration order — and with it the recorded Spawn order —
-     * equal to the runner's sequential spawn order.
+     * The runner's bounded wait for the initial actor it just spawned — NOT
+     * routed: the registrar's waits (spawnMonitor) must run without the engine
+     * lock, or the registering child's route could never take it (a 10s stall,
+     * then a spurious protocol failure). Token-free, so it cannot deadlock; the
+     * bound covers thread-start failures. One wait per spawn keeps registration
+     * order (and the recorded Spawn order) equal to the runner's sequential
+     * spawn order.
      */
     internal func awaitRegisteredActors(count: Int64): Unit {
         if (!registrar.awaitSpawnCount(count)) {
@@ -1267,28 +960,21 @@ internal class PctCoordinator {
     }
 
     /**
-     * Window-close drain: run every remaining registered actor — any
-     * registered actor beyond the initial actors' futures (a retained
-     * route; no producer registers such actors today) — to completion.
-     * The draining thread pushes the token to the
-     * highest-priority Gated actor whenever it is stranded (holder == -1)
-     * and otherwise waits on the drain monitor; the pick is a pure
-     * function of the (replayed) priorities, so record and replay agree
-     * without logging a drain event. Deadlocks WITH a wait-for cycle
-     * never reach the drain (the cycle abort unwinds every actor
-     * first); cycle-free ones (a starved semaphore, an unnotified
-     * condition) still hang here, exactly like the runner's future drain
-     * — they cannot be proven final while an external thread might still
-     * act. Call after the initial actors' futures resolved, before
-     * buildSchedule.
+     * Window-close drain: run every remaining registered actor to completion
+     * (any beyond the initial ones — a retained route with no producer today).
+     * The draining thread pushes the token to the highest-priority Gated actor
+     * whenever it is stranded (holder == -1) and otherwise waits on the drain
+     * monitor; the pick is a pure function of the (replayed) priorities, so
+     * record and replay agree without logging a drain event. Deadlocks with a
+     * cycle never reach the drain (the cycle abort unwinds every actor first);
+     * cycle-free ones hang here like the runner's future drain. Call after the
+     * initial futures resolved, before buildSchedule.
      */
     internal func drainActors(): Unit {
         // LOCK HELD (the window's route). drainMonitor is held across the
-        // engine re-acquisition of the drained wait (drainMonitor ->
-        // engine) — safe because the drain signal (childExit's callers,
-        // post-route) never takes drainMonitor under the engine; the
-        // drain wait runs drained (the engine lock released, drainMonitor
-        // released by the wait itself).
+        // engine re-acquisition of the drained wait (drainMonitor -> engine) —
+        // safe: the drain signal (childExit's callers, post-route) never takes
+        // drainMonitor under the engine.
         drainMonitor.lock()
         while (true) {
             let allDone = table.allFinished()
@@ -1312,21 +998,17 @@ internal class PctCoordinator {
             }
         }
         drainMonitor.unlock()
-        // A crashed spawn site (spawn failure) may leave a stale
-        // expectation; no child can register after the drain.
+        // A crashed spawn site may leave a stale expectation; clear it.
         registrar.clearExpectation()
     }
 
-    // ------------------------------------------------------------------
     // Private dynamic-actor helpers ("Locked" = the engine lock is held).
-    // ------------------------------------------------------------------
 
     /**
-     * Wake the draining thread (the actor-exit callers run this AFTER
-     * their route returns — never under the engine lock: the drainActors
-     * handshake holds drainMonitor across its engine re-acquisition
-     * (drainMonitor -> engine), so a signal under the engine would
-     * invert the order).
+     * Wake the draining thread — only AFTER the caller's route returned, never
+     * under the engine lock: drainActors holds drainMonitor across its engine
+     * re-acquisition (drainMonitor -> engine), so a signal under the engine
+     * would invert the order.
      */
     internal func signalDrain(): Unit {
         drainMonitor.lock()
@@ -1335,12 +1017,11 @@ internal class PctCoordinator {
     }
 
     /**
-     * Did a wait-for cycle abort this iteration? Authoritative abort
-     * verdict for the runner — the PctDeadlockError itself may be
-     * swallowed by the actor op wrappers (execResultOf captures every
-     * exception as the op's recorded result), so the flag, not the
-     * exception, is the signal. Call after the drain (every actor
-     * Finished; no concurrent writer remains).
+     * Did a wait-for cycle abort this iteration? The runner's authoritative
+     * verdict: the op wrappers may swallow PctDeadlockError (execResultOf
+     * captures every exception as the op's recorded result), so the flag, not
+     * the exception, is the signal. Call after the drain (every actor Finished;
+     * no concurrent writer remains).
      */
     internal func isAborted(): Bool {
         // LOCK HELD (the window's route).
@@ -1356,8 +1037,8 @@ internal class PctCoordinator {
      * surfaced.
      */
     internal func buildSchedule(): PCTSchedule {
-        // A plain engine region (not a route — plain pctOnLocked): the snapshot has
-        // no park and no user closure, and the throws below are the
+        // A plain engine region (not a route — plain pctOnLocked): the snapshot
+        // has no park and no user closure, and its throws are the
         // SURFACING (they must reach the runner, not be recorded).
         return pctOnLocked { =>
             let schedule = PCTSchedule(
@@ -1374,17 +1055,13 @@ internal class PctCoordinator {
                 timersHighWater: sched.timersHighWater(),
                 deadlockCycle: deadlockCycle
             )
-            // A cycle abort already fails the iteration with the schedule
-            // (and the abort wave's unusual traversals are expected); the
-            // loud protocol guards would only bury the deadlock diagnosis.
+            // A cycle abort already fails the iteration; the loud protocol
+            // guards would only bury the deadlock diagnosis.
             if (!aborted) {
                 if (protocolViolations != 0) {
-                    // Only the token holder executes dispatch-carrying code,
-                    // and every wrap exit matches its enter — the gate-park
-                    // protocol and the compilation boundary make any other
-                    // dispatch-in-state combination impossible. A non-zero
-                    // count means one of those invariants broke, and the
-                    // schedule semantics can no longer be trusted.
+                    // Only the holder executes dispatch-carrying code and every
+                    // wrap exit matches its enter, so a non-zero count means an
+                    // invariant broke: the schedule cannot be trusted.
                     throw Exception("PCT protocol violation: ${protocolViolations} dispatch event(s) in unexpected state " +
                         "(instrumented code ran off-token, or an enter/exit bracket mismatched).")
                 }
@@ -1396,25 +1073,18 @@ internal class PctCoordinator {
         }
     }
 
-    // ------------------------------------------------------------------
-    // Private protocol helpers. "Locked" = the engine lock is held; wakes
-    // always happen after unlocking (a woken thread is then the only
-    // possible lock taker).
-    // ------------------------------------------------------------------
+    // Private protocol helpers. "Locked" = the engine lock is held; wakes run
+    // under it (non-blocking gate opens; see the class doc).
 
-    // Mark `me` Finished and transfer the token (the shared tail of done
-    // and childExit). LOCK HELD; returns the actor to wake after
-    // unlocking (-1 = nobody). `completedWaiters`: childExit flipped
-    // Waiting joiners to Gated before this call — the exit logs `Complete`
-    // (the mediated-completion event) instead of `Done` (the flip is
-    // a deterministic function of the schedule, so a replayed kind
+    // Mark `me` Finished and transfer the token (the shared tail of done and
+    // childExit). LOCK HELD; returns the actor to wake (-1 = nobody).
+    // `completedWaiters`: Waiting joiners were flipped to Gated before this
+    // call, so the exit logs `Complete` instead of `Done` (a replayed kind
     // mismatch is a real divergence the scheduler detects).
     private func finishLocked(me: Int64, completedWaiters!: Bool = false): Int64 {
         if (aborted) {
-            // cycle abort unwind: complete silently — no flip (the wave
-            // already woke every waiter), no event, no pick (every
-            // remaining actor is unwinding too; the runner's drain
-            // completes on these transitions).
+            // cycle abort unwind: complete silently — no flip (the wave already
+            // woke every waiter), no event, no pick.
             table.markFinished(me)
             return -1
         }
@@ -1439,18 +1109,16 @@ internal class PctCoordinator {
         }
     }
 
-    // Absorb a sync-wrap enter by a non-holder actor: impossible (a
-    // non-holder actor is parked); counted loudly. `Finished` is expected
-    // (pooled-cjthread reuse after completion).
+    // Absorb a sync-wrap enter by a non-holder actor: impossible (a non-holder
+    // actor is parked); counted loudly. `Finished` is expected.
     private func absorbEnterLocked(me: Int64): Unit {
         if (!table.isFinished(me)) {
             protocolViolations++
         }
     }
 
-    // The holder is about to park inside a sync primitive: the token must
-    // move (or the deadlock is recorded). LOCK HELD; returns the actor to
-    // wake after unlocking (-1 = nobody).
+    // The holder is about to park inside a sync primitive: the token must move
+    // (or the deadlock is recorded). LOCK HELD; returns the wake target.
     private func handleBlockEventLocked(me: Int64): Int64 {
         table.markBlocked(me)
         match (sched.blockingTransfer(me, Block)) {
@@ -1458,9 +1126,8 @@ internal class PctCoordinator {
                 transferLocked(to)
                 return to
             case Strand(_) =>
-                // Nobody gated: recovery happens when an external wake
-                // (timed wait expiry) later unblocks an actor, whose
-                // sync-wrap exit claims the token (RESUME).
+                // Nobody gated: recovery comes when an external wake (a
+                // timed-wait expiry) unblocks an actor; its exit resumes.
                 holder = -1
                 deadlocked = true
                 return -1
@@ -1469,26 +1136,21 @@ internal class PctCoordinator {
         }
     }
 
-    // The holder is entering a mediated wait (a future join whose
-    // owner is a live registered child, a condition wait, a virtual
-    // sleep): record Waiting with the wait key, then the same token move
-    // (or deadlock record) as a block. The caller parks on its own gate
-    // after this returns; its only wake is a token grant — for a join,
-    // the owner's completion flip (childExit); for a sleep, the timer
-    // fire. LOCK HELD; returns the actor to wake after unlocking
-    // (-1 = nobody).
+    // The holder is entering a mediated wait (a future join on a live
+    // registered child, a condition wait, a virtual sleep): record Waiting with
+    // the wait key, then the same token move (or deadlock record) as a block.
+    // The caller then parks on its own gate; only a token grant wakes it. LOCK
+    // HELD; returns the actor to wake, or -1.
     private func handleParkEventLocked(me: Int64, key: Object,
         edge!: PctWaitEdgeKind = NoEdge): Int64 {
         table.markWaiting(me, key, edge)
         return parkDecisionLocked(me)
     }
 
-    // The mediated-park decision core (state and key already recorded):
-    // the wait-for cycle check first (a wait-for cycle closed by this
-    // park is a proven deadlock — the abort unlocks, waves every parked
-    // actor and throws, never returning), then the scheduler's Wait
-    // transfer. LOCK HELD; returns the actor to wake after unlocking
-    // (-1 = nobody).
+    // The mediated-park decision core (state and key already recorded): the
+    // wait-for cycle check first — a cycle closed by this park is a proven
+    // deadlock: the abort unlocks, waves every parked actor and throws, never
+    // returning — then the scheduler's Wait transfer. LOCK HELD.
     private func parkDecisionLocked(me: Int64): Int64 {
         if (!aborted) {
             if (let Some(cycle) <- graph.detectCycle(me)) {
@@ -1500,12 +1162,9 @@ internal class PctCoordinator {
                 transferLocked(to)
                 return to
             case Strand(_) =>
-                // Nobody gated: recovery is possible only if the waited
-                // key's owner later acts externally — the waited child
-                // itself resumes and completes (its childExit flips this
-                // waiter), or a non-actor thread releases the primitive
-                // (the flip plus the stranded-token grant in medRelease
-                // revive it).
+                // Nobody gated: recovery needs an external act — the waited
+                // child resumes and completes (childExit flips this waiter), or
+                // a non-actor thread releases (medRelease revives it).
                 holder = -1
                 deadlocked = true
                 return -1
@@ -1514,13 +1173,10 @@ internal class PctCoordinator {
         }
     }
 
-    // ------------------------------------------------------------------
-    // The wait-for cycle abort. The cycle DETECTION lives in the
-    // wait-for graph (pct_wait_graph.cj: tracked ownership + the park-time
-    // BFS); this section is the protocol response — the abort gate every
-    // actor-side entry checks, and the wave that unwinds the iteration.
+    // The wait-for cycle abort: detection lives in pct_wait_graph.cj; this
+    // section is the protocol response — the abort gate every actor-side entry
+    // checks, and the wave that unwinds the iteration.
     // LOCK HELD for everything in this section.
-    // ------------------------------------------------------------------
 
     /**
      * Abort check for actor-side coordinator entries. LOCK HELD; throws
@@ -1537,17 +1193,17 @@ internal class PctCoordinator {
     }
 
     /**
-     * Abort the iteration on a detected wait-for cycle (the cycle abort).
-     * Records the cycle, logs the `Deadlock` event, strands the token,
-     * wakes every actor parked on its gate (Waiting or Gated — their
-     * parks return without a grant and every coordinator entry throws
-     * PctDeadlockError from there, unwinding each actor through its
-     * child entry so its future resolves and the runner's drain
-     * completes), and throws out of the detector's own park path.
-     * LOCK HELD on entry; the caller route
-     * releases on the throw; never returns. The wave's wakes run under
-     * the lock — safe: a woken thread only contends on the mutex until
-     * the aborting region ends.
+     * Abort the iteration on a detected wait-for cycle (the cycle abort):
+     * record the cycle, log the `Deadlock` event, strand the token, wake every
+     * actor parked on its gate (their parks return without a grant, and every
+     * coordinator entry throws from there, so each actor unwinds through its
+     * child entry, its future resolves, and the runner's drain completes), and
+     * throw out of the detector's park. LOCK HELD on entry; the caller's route
+     * releases on the throw; never returns. The wakes run under the lock — the
+     * woken threads only contend until it ends.
+     *
+     * @throws PctDeadlockError always: the engine-control abort that
+     * unwinds the detector's park.
      */
     private func abortIterationLocked(me: Int64, cycle: Array<Int64>): Unit {
         aborted = true
@@ -1581,15 +1237,11 @@ internal class PctCoordinator {
             "(actor ${me}'s park closed it); iteration aborted, every actor unwound.")
     }
 
-    // Fair-mode yield decision core: gate the holder and pick the
-    // longest-gated (oldest park) other gated actor — park order, not a
-    // fixed preference, so >= 2 waiters cannot starve the parked producer
-    // they all spin against. Like blocking (and unlike a preemption) it
-    // consumes no PCP budget, because the holder gives up the token of
-    // its own accord. LOCK HELD; returns the grant target (the caller
-    // wakes it and parks outside the lock), or -1 when nobody can take
-    // the token (keep running — the deadlock detector covers stuck
-    // cases).
+    // Fair-mode yield decision core: gate the holder and pick the longest-gated
+    // other actor (park order, not a fixed preference), so >= 2 waiters cannot
+    // starve the parked producer they all spin against. Consumes no PCP budget
+    // (voluntary, like blocking). LOCK HELD; returns the grant target, or -1
+    // when nobody can take the token (keep running).
     private func fairYieldLocked(me: Int64): Int64 {
         table.markGated(me)
         let to = sched.fairYield(me)
@@ -1607,9 +1259,7 @@ internal class PctCoordinator {
         sched.resetStarvation() // the new holder's grid-poll run starts fresh
     }
 
-    // Wake a granted target: every park (registration, op-boundary switch
-    // and post-block re-gate) sits on the actor's own gate, so the grant
-    // is a plain open from Cangjie.
+    // Wake a granted target: every park sits on the actor's own gate.
     private func wake(to: Int64): Unit {
         table.openGate(to)
     }

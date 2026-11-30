@@ -9,18 +9,14 @@
 package stdx.unittest.concurrent
 
 /**
- * How a segment touched a synchronizing key (see
- * PctBaseScheduler.noteSync). The DPOR dependency oracle is kind-aware
- * for atomics: a shared key is a dependency unless BOTH sides touched
- * it with pure reads (`AtomicRead` notes commute — same-location reads
- * are independent; every other shared-key pair is dependent). Lock,
- * condition and future keys are always dependent in both directions.
- * The race reporter derives release→acquire happens-before edges from
- * the kinds: a segment noting `Release` of a key happens-before a
- * later-closing segment of another actor noting `Acquire` of the same
- * key. Atomics carry no edge (their interleaving is the DPOR oracle's
- * business, not the reporter's — no read-from relation is derivable
- * from key identities alone).
+ * How a segment touched a synchronizing key (see noteSync). DPOR's
+ * dependency oracle: a shared key is a dependency unless BOTH sides
+ * touched it with pure reads (`AtomicRead` notes commute); lock,
+ * condition and future keys always depend both ways. The race reporter
+ * derives only release -> acquire happens-before edges (a `Release`
+ * segment happens before another actor's later-closing `Acquire` of the
+ * same key); atomics carry none — key identities yield no read-from
+ * relation.
  */
 internal enum PctSyncNoteKind <: Equatable<PctSyncNoteKind> {
     | Acquire // an acquire attempt / completed acquire / condition wait / mediated join
@@ -40,14 +36,10 @@ internal enum PctSyncNoteKind <: Equatable<PctSyncNoteKind> {
 }
 
 /**
- * The verdict of the starvation recovery point
- * (PctBaseScheduler.noteGridContinue): `RunOn` — the run continues (streak
- * below the threshold or no gated peer to rescue); `YieldNow` — the
- * policy is YieldFairly and this iteration switches to fair scheduling,
- * the caller's response is the voluntary yield; `Obstruct` — the policy
- * is ThrowObstruction, the caller unwinds out of the engine region and
- * throws the carried exception so it unwinds the obstructed operation
- * (see ObstructionDetectedException).
+ * The verdict of the starvation recovery point (noteGridContinue):
+ * `RunOn` — continue; `YieldNow` — the iteration switches to fair
+ * scheduling and the caller yields; `Obstruct` — the caller leaves the
+ * engine region and throws the carried exception.
  */
 internal enum GridWallVerdict {
     | RunOn
@@ -56,73 +48,41 @@ internal enum GridWallVerdict {
 }
 
 /**
- * The abstract scheduling policy of one iteration (pct_coordinator.cj owns
- * and drives it): the shared decision-record machinery — the schedule log
- * with its replay-vs-record branching, the virtual clock, the
- * starvation/fair-mode recovery, and the transfer-decision templates.
+ * The abstract scheduling policy of one iteration (pct_coordinator.cj
+ * owns and drives it). The transfer methods are TEMPLATES — replay
+ * consumption, grant validation, the divergence flag and event recording
+ * live here — and each fresh PICK is a `pick*` hook: the defaults are the
+ * PCT picks, DporScheduler overrides them with guide-driven decisions.
+ * The `on*` hooks are documented at their definitions. Everything is a
+ * pure function of the actor table plus the policy's own decision state:
+ * no parks, wakes or token bookkeeping (the coordinator's protocol).
  *
- * The transfer methods are TEMPLATES: the replay consumption, the
- * grant-target validation, the divergence flag, and the event recording
- * are policy-independent and live here; each fresh PICK is a hook
- * (`pick*` below) that a concrete policy overrides. The default hook
- * bodies are the PCT picks (only the seeded RNG machinery is
- * PctScheduler's own). DporScheduler (dpor_scheduler.cj) overrides the
- * picks with guide-driven decisions.
- *
- * Policy hooks the coordinator drives besides the picks:
- *  - `onDecisionPoint(holder)` — fired at the head of every transfer
- *    decision; PCT runs its priority-change-point machinery there.
- *  - `onDecisionEnter(me, kind, fromGrid)` — fired at the head of every
- *    decision made ON an actor's thread (op boundaries, grid points,
- *    parks, releases, exits, yields); DPOR drains its mtrace segment and
- *    logs the decision there. PCT does nothing.
- *  - `noteSync(me, key, kind)` — fired by the coordinator at every
- *    synchronizing event it mediates (a grid dispatch's atomic identity,
- *    a contended acquire's key, a condition's keys, a release's key, a
- *    completing child's future identity); DPOR attaches the key to the
- *    actor's closing segment. PCT does nothing.
- *  - `childRegistered(child, spawner)` — fired at a child actor's
- *    registration; DPOR records the spawn happens-before edge. PCT does
- *    nothing.
- *
- * Everything is a pure function of the actor table's state plus the
- * policy's own decision state — no parks, no wakes, no token bookkeeping
- * (those are the coordinator's protocol).
- *
- * LOCK CONTRACT: this class is NOT thread-safe on its own. Every method
- * is called by the coordinator under its lock.
+ * LOCK CONTRACT: NOT thread-safe on its own; every method is called by the
+ * coordinator under its lock.
  */
 internal abstract class PctBaseScheduler {
     protected let table: PctActorTable
     // The recorded event stream + replay state (see PctScheduleLog).
     protected let log = PctScheduleLog()
-    // The virtual clock (pct_clock.cj): the logical time and the armed
-    // virtual timers; fires only at quiescence (see fireTimer).
+    // The virtual clock (pct_clock.cj); fires only at quiescence (fireTimer).
     protected let clock = PctClock()
 
-    // Fair-mode anti-starvation (shared by every policy: a serializing
-    // scheduler can livelock on an operation that waits for a frozen
-    // peer; the recovery is either the voluntary-yield fair mode or the
-    // per-op bounded wait — see ObstructionPolicy). See PctScheduler's
-    // class doc for the mechanism.
+    // Anti-starvation (every policy): a serializing scheduler can livelock
+    // on an operation waiting for a frozen peer, so `starvationThreshold`
+    // consecutive grid checks trigger `obstructionPolicy`: always
+    // YieldFairly for PCT (the liveness mechanism), the scenario's choice
+    // for DPOR (default ThrowObstruction).
     protected let starvationThreshold: UInt64
-    // What happens at the starvation recovery point. PCT schedulers are
-    // always YieldFairly (the default below — the liveness mechanism);
-    // DPOR schedulers take it from DporWindowConfig (default
-    // ThrowObstruction — see ObstructionDetectedException).
     protected let obstructionPolicy: ObstructionPolicy
     protected var starvationPolls: UInt64 = 0
     protected var fairMode: Bool = false
     private var starvationSwitches: UInt64 = 0
 
     // Voluntary-switch bound (PctWindowConfig.switchBound): the maximum
-    // number of voluntary op-boundary/grid preemptions per schedule, or
-    // -1 for unbounded. Counted by the internal opBoundarySwitch entry
-    // (both record and replay, so the count is schedule-stable);
-    // enforced only by the default (PCT) pick policy — DPOR's guided
-    // grants are bounded plan-side by the explorer instead. Forced
-    // transfers (park/wait/exit handoffs) and fair-mode yields are never
-    // counted: they are required for liveness, not exploratory switches.
+    // number of op-boundary/grid preemptions per schedule, -1 = unbounded.
+    // Counted by opBoundarySwitch (record and replay alike), enforced by
+    // the PCT pick only (DPOR is bounded plan-side); forced transfers and
+    // fair-mode yields never count (liveness, not exploration).
     protected let switchBound: Int64
     private var voluntarySwitches: UInt64 = 0
 
@@ -138,81 +98,51 @@ internal abstract class PctBaseScheduler {
         this.table = table
     }
 
-    // ------------------------------------------------------------------
-    // Policy hooks.
-    // ------------------------------------------------------------------
+    // --- Policy hooks ---
 
-    /**
-     * The head of every transfer decision: policy bookkeeping before the
-     * replay-or-fresh branch. PCT: the priority-change-point machinery
-     * (the RNG draw in record mode, the recorded-event consumption in
-     * replay mode). Default: nothing.
-     */
+    /** Head of every transfer decision, before the replay-or-fresh branch.
+     * PCT: the priority-change-point machinery (the RNG draw in record
+     * mode, the recorded event's consumption in replay). Default: nothing. */
     protected open func onDecisionPoint(holder: Int64): Unit {}
 
-    /**
-     * The head of a decision made on an actor's own thread: `me`'s
-     * segment is closing here (its mtrace events are drainable on this
-     * thread) and the decision outcome follows. PCT: nothing. DPOR: the
-     * segment drain + the decision log. `kind` is the event kind the
-     * decision will record (Switch at op boundaries and grid points —
-     * grid points carry the closing segment's atomic key through
-     * noteSync); `fromGrid` distinguishes grid polls from op boundaries.
-     */
+    /** Head of a decision made on an actor's own thread: `me`'s mtrace
+     * segment is closing here (drainable). DPOR drains it and logs the
+     * decision; PCT does nothing. `kind` is the event kind the decision
+     * will record; `fromGrid` tells grid polls from op boundaries. */
     protected open func onDecisionEnter(me: Int64, kind: PctEventKind, fromGrid: Bool): Unit {}
 
-    /**
-     * A synchronizing event the coordinator mediates for `me`: the key
-     * the event synchronizes on (the atomic object of a grid dispatch,
-     * the mutex/semaphore of a contended acquire or a release, the
-     * condition (and lock) of a condition wait, the future of a mediated
-     * join or a completing child), and HOW the segment touched it (see
-     * [[PctSyncNoteKind]]). Called BEFORE the decision the event
-     * terminates in, under the engine lock. PCT: nothing. DPOR:
-     * attaches the note to `me`'s closing segment — the key set is the
-     * sync partial order's edge set (dependency oracle), the kinds feed
-     * the race reporter's release→acquire happens-before edges. (The
-     * internal entry routes through the overridable `onSyncKey` hook —
-     * `internal` members cannot be `open` in Cangjie.)
-     */
+    /** A synchronizing event the coordinator mediates for `me`: the key
+     * (an atomic, a mutex/semaphore, a condition, a future) and how the
+     * segment touched it (PctSyncNoteKind). Called under the engine lock,
+     * BEFORE the decision the event ends in; DPOR attaches the note to
+     * `me`'s closing segment, PCT does nothing. Routes through the
+     * overridable `onSyncKey` (`internal` members cannot be `open`). */
     internal func noteSync(me: Int64, key: Object, kind: PctSyncNoteKind): Unit {
         onSyncKey(me, key, kind)
     }
 
     protected open func onSyncKey(me: Int64, key: Object, kind: PctSyncNoteKind): Unit {}
 
-    /**
-     * A child actor registered (its slot claimed, gated at the
-     * registration park); `spawner` is the current token holder (-1 for
-     * the runner's initial actors — no actor's recorded accesses precede
-     * them). Called under the engine lock, BEFORE the registration
-     * park. PCT: nothing. DPOR: records the spawn happens-before edge —
-     * the spawner's in-progress segment (the one containing the spawn
-     * site) into the child's first segment. (Routes through the
-     * overridable `onChildRegistered` hook, noteSync-style.)
-     */
+    /** A child actor registered (slot claimed, gated at the registration
+     * park); `spawner` is the token holder, -1 for the runner's initial
+     * actors (no actor's recorded accesses precede them). Called under the
+     * engine lock, BEFORE the registration park; DPOR records the spawn
+     * happens-before edge (the spawner's in-progress segment into the
+     * child's first). */
     internal func childRegistered(child: Int64, spawner: Int64): Unit {
         onChildRegistered(child, spawner)
     }
 
     protected open func onChildRegistered(child: Int64, spawner: Int64): Unit {}
 
-    /** The iteration's first grant: the highest-priority gated actor. */
     protected open func pickInitial(): Int64 {
         return pickNextGated()
     }
 
-    /**
-     * An op-boundary (or grid-point) switch decision: the default keeps
-     * the holder running unless a strictly higher-priority gated actor
-     * preempts (PCT). A configured switch bound (>= 0) caps the number
-     * of such voluntary preemptions per schedule: once spent, the holder
-     * always keeps the token here (forced transfers and fair-mode yields
-     * still move it — liveness is unaffected). The count is a
-     * deterministic function of the decision sequence, so record and
-     * replay agree; replay mode never consults this hook anyway (it
-     * consumes the recorded event directly).
-     */
+    /** An op-boundary (or grid-point) switch decision: PCT preempts only
+     * for a strictly higher-priority gated actor, and never once the
+     * switch bound is spent (forced transfers and fair-mode yields still
+     * move the token, so liveness is unaffected). Replay never calls it. */
     protected open func pickOpBoundary(me: Int64): Int64 {
         if (switchBound >= 0 && voluntarySwitches >= UInt64(switchBound)) {
             return -1
@@ -220,35 +150,25 @@ internal abstract class PctBaseScheduler {
         return pickHigherPriorityGated(me)
     }
 
-    /**
-     * A token-release decision (a blocking park, an unlock/release/
-     * notify yield, an exit): the default grants the highest-priority
-     * gated actor — the releaser itself is Gated at this point and
-     * competes (PCT).
-     */
+    /** A token-release decision (blocking park, unlock/release/notify
+     * yield, exit): PCT grants the highest-priority gated actor — the
+     * releaser is Gated by now and competes. */
     protected open func pickTransferAny(me: Int64, kind: PctEventKind): Int64 {
         return pickNextGated()
     }
 
-    /** A fair-mode voluntary yield: the longest-gated (oldest park) actor
-     * other than me — NOT a priority or slot-order pick. A fixed-
-     * preference pick lets >= 2 waiters spinning against a parked
-     * producer (the obstruction-freedom violation fair mode exists to
-     * rescue) yield to each other forever and starve it: the producer
-     * gated before any waiter's first yield, so park order reaches it
-     * first by construction. */
+    /** A fair-mode voluntary yield: the longest-gated actor other than me —
+     * NOT a priority or slot-order pick, which lets >= 2 waiters spinning
+     * on a parked producer starve it by yielding to each other forever:
+     * park order reaches the producer first (it gated before their yields). */
     protected open func pickFairYield(me: Int64): Int64 {
         return pickOldestGatedOther(me)
     }
 
-    /**
-     * A spawn registration's priority rank: the default is PCT's seeded
-     * draw in [1, max+1] (the rank is recorded in the Spawn event and
-     * replay applies it — the base's applySpawnRank performs the
-     * insertion).
-     */
+    /** A spawn registration's priority rank. Base default (DPOR): append at
+     * the bottom priority; PctScheduler overrides it with its seeded draw
+     * in [1, max+1]. applySpawnRank performs the insertion. */
     protected open func drawSpawnRank(slot: Int64): Int64 {
-        // Deterministic default (DPOR): append at the bottom priority.
         return table.maxPriorityOtherThan(slot) + 1
     }
 
@@ -257,11 +177,9 @@ internal abstract class PctBaseScheduler {
         return pickNextGated()
     }
 
-    /** The drain pick (drainActors' stranded-token push): a pure
-     * function of the table, never logged (record/replay must agree
-     * without an event). Default: the highest-priority gated actor.
-     * (The internal entry routes through the overridable `pickDrain`
-     * hook — `internal` members cannot be `open` in Cangjie.) */
+    /** The drain pick (drainActors' stranded-token push): a pure function
+     * of the table, never logged (record and replay must agree without an
+     * event). Routes through `pickDrain`, like noteSync. */
     internal func drainPick(): Int64 {
         return pickDrain()
     }
@@ -270,11 +188,8 @@ internal abstract class PctBaseScheduler {
         return pickNextGated()
     }
 
-    // ------------------------------------------------------------------
-    // Decision accounting.
-    // ------------------------------------------------------------------
+    // --- Decision accounting ---
 
-    /** One more decision at an actor's op boundary. */
     internal func bumpTotalPolls(): Unit {
         totalPolls += 1u64
     }
@@ -296,47 +211,28 @@ internal abstract class PctBaseScheduler {
         return starvationSwitches
     }
 
-    // ------------------------------------------------------------------
-    // Starvation recovery (fair mode).
-    // ------------------------------------------------------------------
+    // --- Starvation recovery (fair mode) ---
 
     /** Is this iteration in fair mode (grid points are yields)? */
     internal func isFairMode(): Bool {
         return fairMode
     }
 
-    /**
-     * Obstruction detected at the starvation recovery point (the
-     * ThrowObstruction branch): the scheduler is about to throw. Default:
-     * nothing. The DPOR scheduler records the event (the completed
-     * decision whose keep triggered the streak — the position a rescue
-     * branch replaces with a grant — and the gated rescue candidates)
-     * so the driver can push the peer-grant children (the throw marks
-     * the dead-end branch; the planned grants model the
-     * wall-resolved completions — a peer on another core making the
-     * spinner's wait succeed — that neither the throw nor the race
-     * machinery can reach). Called before the exception is built.
-     */
+    /** Obstruction detected at the recovery point (ThrowObstruction): the
+     * scheduler is about to throw. Default: nothing. DPOR records the
+     * decision that triggered the streak (where a rescue branch grants
+     * instead) and the gated rescue candidates, so its driver can push
+     * peer-grant children modeling wall-resolved completions that neither
+     * the throw nor the race machinery can reach. */
     protected open func onObstructionDetected(me: Int64, gatedPeers: Array<Int64>): Unit {}
 
-    /**
-     * A fast-mode grid continue by the holder (no token transfer): count
-     * the consecutive run and, when it reaches the threshold with a gated
-     * peer to rescue, apply the obstruction policy — YieldFairly switches
-     * this iteration to fair scheduling (the caller's response to
-     * `YieldNow` is the voluntary yield), ThrowObstruction hands back the
-     * exception the caller must throw (it is inside an engine region —
-     * the throw happens after its release, so the actor's next
-     * coordinator entry is safe).
-     *
-     * The throw branch resets the streak: there is no token transfer to
-     * reset it (transferLocked does that on yields), and without the
-     * reset the actor's very next scheduling check would re-trigger at
-     * the spent counter — every subsequent operation would throw after a
-     * single check. With the reset each operation gets its own full
-     * bounded wait. The fair branch needs no reset: the yield's
-     * transfer resets the streak there.
-     */
+    /** A fast-mode grid continue by the holder (no token transfer): count
+     * the run; at the threshold with a gated peer to rescue, YieldFairly
+     * switches the iteration to fair scheduling (the caller yields) or
+     * ThrowObstruction returns the exception the caller throws AFTER
+     * leaving the engine region. The throw branch resets the streak (no
+     * transfer does it), else every later operation would throw after a
+     * single check instead of one full bounded wait. */
     internal func noteGridContinue(me: Int64): GridWallVerdict {
         starvationPolls += 1u64
         if (starvationPolls >= starvationThreshold) {
@@ -344,12 +240,8 @@ internal abstract class PctBaseScheduler {
                 return RunOn
             }
             if (obstructionPolicy == ThrowObstruction) {
-                // Guide-uniform: no token transfer, no schedule event —
-                // the throw is a deterministic function of the streak
-                // counter and the gate state, so replay re-derives it at
-                // the same decision. The hook lets the DPOR scheduler
-                // record the position + rescue candidates before the
-                // unwind (the driver pushes the peer-grant children).
+                // No transfer, no event: the throw is a deterministic
+                // function of streak + gate state, so replay re-derives it.
                 let polls = starvationPolls
                 starvationPolls = 0u64
                 onObstructionDetected(me, table.gatedPeersOf(me))
@@ -377,12 +269,10 @@ internal abstract class PctBaseScheduler {
         starvationPolls = 0u64
     }
 
-    // ------------------------------------------------------------------
-    // Replay helpers.
-    // ------------------------------------------------------------------
+    // --- Replay helpers ---
 
-    // A clean replay consumes recorded events; once diverged (or in
-    // record mode) every decision runs fresh and its outcome is logged.
+    // A clean replay consumes recorded events; once diverged (or in record
+    // mode) every decision runs fresh and its outcome is logged.
     protected func inCleanReplay(): Bool {
         return log.isReplayMode() && !log.isDiverged()
     }
@@ -395,10 +285,9 @@ internal abstract class PctBaseScheduler {
         log.markDiverged()
     }
 
-    // Validate a consumed replay grant against the live gated set. Most
-    // decisions never record to = -1 (a recorded -1 there is a
-    // divergence); the park/exit decisions legitimately record it (the
-    // token stranded), so only a real target is validated.
+    // Validate a replayed grant against the live gated set. Most decisions
+    // never record to = -1 (a recorded -1 there is a divergence); park/exit
+    // legitimately record it (the token stranded), hence `minusOneOk`.
     protected func validatedGrant(to: Int64, minusOneOk!: Bool): Int64 {
         if (to != -1 || !minusOneOk) {
             if (!table.isGated(to)) {
@@ -409,21 +298,15 @@ internal abstract class PctBaseScheduler {
         return to
     }
 
-    // ------------------------------------------------------------------
-    // Transfer decisions (the coordinator's request API). Everything
-    // replay-related lives here: the strict/lenient matching, the
-    // grant-target validation, the divergence flag, and the event
-    // recording. The coordinator executes the token protocol on the
-    // returned decision and stays blind to whether it came from a
-    // loaded replay, a policy pick, or a DPOR guide.
-    // ------------------------------------------------------------------
+    // --- Transfer decisions (the coordinator's request API) ---
+    // All replay logic lives here (strict/lenient matching, grant
+    // validation, the divergence flag, event recording); the coordinator
+    // executes the returned decision blind to its source (loaded replay,
+    // policy pick or DPOR guide).
 
-    /**
-     * The iteration's first grant (the runner's releaseFirst): the token
-     * starts stranded and moves to the pick's target. Returns the grant
-     * target, or -1 when nobody is gated yet (nothing logged). Strict
-     * replay match on the initial `Switch(from = -1)`.
-     */
+    /** The iteration's first grant (releaseFirst): the token starts
+     * stranded. -1 = nobody is gated yet (nothing logged). Strict replay
+     * match on the initial `Switch(from = -1)`. */
     internal func initialSwitch(): Int64 {
         onDecisionEnter(Int64(-1), Switch, false)
         var to: Int64 = -1
@@ -443,15 +326,12 @@ internal abstract class PctBaseScheduler {
         return to
     }
 
-    /**
-     * An op-boundary or grid-point switch decision (the coordinator's
-     * poll): may move the token to another gated actor. Returns the
-     * target, or -1 when the holder keeps running (the common case).
-     * The lenient replay match keys on the actor's decision counter (a
-     * non-matching peeked event belongs to a later decision); a diverged
-     * replay keeps the holder running — no fresh pick on this path, the
-     * schedule is flagged at the end.
-     */
+    /** An op-boundary or grid-point switch decision (the coordinator's
+     * poll): may move the token to another gated actor; -1 = the holder
+     * keeps running. Lenient replay match keyed on the decision counter (a
+     * non-matching peeked event is a later decision's); a diverged replay
+     * keeps the holder running (no fresh pick; the schedule is flagged at
+     * the end). */
     internal func opBoundarySwitch(me: Int64, fromGrid!: Bool = false): Int64 {
         onDecisionEnter(me, Switch, fromGrid)
         onDecisionPoint(me)
@@ -472,13 +352,10 @@ internal abstract class PctBaseScheduler {
         return to
     }
 
-    /**
-     * A fair-mode voluntary yield (the coordinator's yieldToken): the
-     * holder parks and the token moves to another gated actor. Returns
-     * the target, or -1 when nobody is yieldable (the caller keeps
-     * running; nothing logged). Lenient and keyed on the decision
-     * counter like the op-boundary switch.
-     */
+    /** A fair-mode voluntary yield (yieldToken): the holder parks and the
+     * token moves to another gated actor; -1 = nobody yieldable (the caller
+     * keeps running, nothing logged). Lenient and decision-counter-keyed
+     * like opBoundarySwitch. */
     internal func fairYield(me: Int64): Int64 {
         onDecisionEnter(me, FairYield, false)
         resetStarvation()
@@ -497,26 +374,20 @@ internal abstract class PctBaseScheduler {
         return to
     }
 
-    /**
-     * A blocking park transfer (the coordinator's Block/Wait decisions):
-     * the token moves to ANY gated actor, a virtual timer fires at the
-     * quiescence this park creates (the waiter of the earliest live
-     * timer is granted directly — the Timer event precedes this park's
-     * own event in the stream), or the token strands (the Deadlock
-     * marker is recorded — recovery is a later external wake). Strict
-     * replay match accepting the recorded Deadlock alternative; a
-     * replayed Deadlock strands exactly like a fresh nobody-gated pick,
-     * re-recording the marker.
-     */
+    /** A blocking park transfer (the coordinator's Block/Wait decisions):
+     * the token moves to ANY gated actor; at the quiescence this park
+     * creates the earliest live virtual timer fires and its waiter is
+     * granted instead; otherwise the token strands (the Deadlock marker is
+     * recorded; recovery is a later external wake). Strict replay match
+     * that also accepts a recorded Deadlock. */
     internal func blockingTransfer(me: Int64, kind: PctEventKind): PctTransfer {
         onDecisionEnter(me, kind, false)
         onDecisionPoint(me)
         var to: Int64 = -1
         if (inCleanReplay()) {
-            // A recorded fire at this strand point: its Timer event sits
-            // at the cursor, immediately before this park's own event
-            // (the flip must happen before the event's grant target is
-            // validated as Gated).
+            // A recorded fire at this strand point: its Timer event sits at
+            // the cursor just before this park's event — the flip must
+            // precede the validation of the event's grant target as Gated.
             if (log.peekIsTimer()) {
                 if (fireTimer() < 0) {
                     diverge() // the code's timeouts diverged from the record
@@ -547,16 +418,11 @@ internal abstract class PctBaseScheduler {
         return Strand(true)
     }
 
-    /**
-     * An unlock/release/notify yield (the mediated acquire and
-     * condition-wait protocols): the gated releaser competes with the
-     * flipped waiters for the token. Returns the grant
-     * target (may be `me` — the releaser wins its own yield), or Silent
-     * when the fresh pick finds nobody (unreachable in practice: the
-     * flipped waiters are gated). Strict replay match on the event kind —
-     * a silent unlock never reaches a decision (the coordinator's flip
-     * pre-check), so the match cannot diverge a faithful replay.
-     */
+    /** An unlock/release/notify yield: the gated releaser competes with
+     * the flipped waiters for the token; the grant may be `me`. Silent when
+     * the fresh pick finds nobody (unreachable: the flipped waiters are
+     * gated). Strict replay match — a silent unlock never reaches a
+     * decision, so a faithful replay cannot diverge here. */
     internal func unlockTransfer(me: Int64, kind: PctEventKind): PctTransfer {
         onDecisionEnter(me, kind, false)
         onDecisionPoint(me)
@@ -571,9 +437,7 @@ internal abstract class PctBaseScheduler {
         if (isFreshDecision()) {
             to = pickTransferAny(me, kind) // the releaser (now Gated) competes with the flipped waiters
             if (to < 0) {
-                // Unreachable in practice (the flipped waiters are Gated);
-                // keep the protocol total by attempting a virtual fire
-                // before falling silent.
+                // Unreachable in practice; the fire keeps the protocol total.
                 to = fireTimer()
             }
         }
@@ -584,24 +448,19 @@ internal abstract class PctBaseScheduler {
         return Grant(to)
     }
 
-    /**
-     * An actor's exit transfer (the shared Done/childExit tail): the
-     * token moves to any gated actor, or the exit strands (the exitKind
-     * event with to = -1 is recorded; a Deadlock follows it iff blocked
-     * or waiting actors remained — the flag on Strand). Strict replay
-     * match: Done/Complete per the live exit kind (a kind mismatch is a
-     * real divergence — the joiner flip is a deterministic function of
-     * the schedule), to = -1 is a legitimate recorded outcome, and the
-     * trailing recorded Deadlock (a strand with waiters) is consumed
-     * leniently to keep the cursor aligned.
-     */
+    /** An actor's exit transfer (the shared Done/childExit tail): the token
+     * moves to any gated actor, or the exit strands: the `exitKind` event
+     * with to = -1 is recorded, plus a Deadlock iff actors remained
+     * blocked/waiting (the flag on Strand). Strict replay match: the kind
+     * must equal `exitKind` (the joiner flip is deterministic), to = -1 is
+     * legitimate, and a trailing recorded Deadlock is consumed leniently
+     * to keep the cursor aligned. */
     internal func exitTransfer(me: Int64, exitKind: PctEventKind): PctTransfer {
         onDecisionEnter(me, exitKind, false)
         onDecisionPoint(me)
         var to: Int64 = -1
         if (inCleanReplay()) {
-            // A recorded virtual fire at this exit's strand point (the
-            // Timer event precedes the exit event; see blockingTransfer).
+            // A recorded fire at this strand point (see blockingTransfer).
             if (log.peekIsTimer() && fireTimer() < 0) {
                 diverge()
             }
@@ -611,11 +470,8 @@ internal abstract class PctBaseScheduler {
                 } else {
                     to = validatedGrant(Int64(ev.to), minusOneOk: true)
                 }
-                // The trailing recorded Deadlock (a strand with waiters) is
-                // consumed leniently to keep the cursor aligned — only a
-                // faithful strand consumes it: the kind mismatch above, or
-                // a failed grant validation, diverges, and the flag gates
-                // this out.
+                // Only a faithful strand consumes the trailing Deadlock: the
+                // kind mismatch or a failed grant validation diverges first.
                 if (to == -1 && !log.isDiverged()) {
                     let _ = log.tryConsume(Deadlock, from: Some(me))
                 }
@@ -626,9 +482,7 @@ internal abstract class PctBaseScheduler {
         if (isFreshDecision()) {
             to = pickTransferAny(me, exitKind)
             if (to < 0) {
-                // Quiescence at an exit: the earliest live virtual timer
-                // fires (the exit event records it as the grant target);
-                // only a fireless quiescence strands.
+                // Quiescence at an exit: only a fireless quiescence strands.
                 to = fireTimer()
             }
         }
@@ -644,15 +498,10 @@ internal abstract class PctBaseScheduler {
         return Strand(false)
     }
 
-    /**
-     * Phase 1 of a spawn registration (childEnter): the slot the child
-     * binds, and — in a faithful replay — the priority rank recorded in
-     * its Spawn event. The consumed event is re-recorded verbatim (the
-     * recorded spawner's identity included) so the replay's own schedule
-     * equals the loaded one; a missing event diverges and the
-     * registration continues in record mode (a fresh slot; the rank is
-     * drawn at apply time).
-     */
+    /** Phase 1 of a spawn registration (childEnter): the slot the child
+     * binds, plus the rank recorded in its Spawn event in a faithful
+     * replay (re-recorded verbatim, so the replay's schedule equals the
+     * loaded one; a missing event diverges: a fresh slot, rank -1). */
     internal func spawnDecision(): PctSpawnDecision {
         if (inCleanReplay()) {
             if (let Some(ev) <- log.tryConsume(Spawn)) {
@@ -664,14 +513,9 @@ internal abstract class PctBaseScheduler {
         return PctSpawnDecision(slot: table.slotCount(), rank: Int64(-1))
     }
 
-    /**
-     * Phase 2 of a spawn registration (after the coordinator registered
-     * the slot in the table): apply the rank — the replayed one recorded
-     * in the Spawn event, or the policy's draw (the seeded pick in PCT,
-     * the deterministic append in DPOR), which is what gets logged in
-     * record mode. `spawner` is the live token holder the fresh event is
-     * attributed to.
-     */
+    /** Phase 2 of a spawn registration (the slot is in the table): apply
+     * the replayed rank or the policy's draw, which is then logged,
+     * attributed to `spawner` (the live token holder). */
     internal func applySpawnRank(d: PctSpawnDecision, spawner: Int64): Unit {
         if (d.rank >= 0) {
             table.insertPriorityAt(d.slot, d.rank)
@@ -682,12 +526,9 @@ internal abstract class PctBaseScheduler {
         log.logEvent(Spawn, spawner, d.slot, UInt64(rank))
     }
 
-    /**
-     * Deadlock recovery by a timed waiter's own expiry (onSyncExit): the
-     * externally-woken actor claims the stranded token. The Resume event
-     * is recorded; a clean replay diverges here (a Resume-free schedule
-     * must not deadlock — wall-clock recovery is not replayable).
-     */
+    /** Deadlock recovery by a timed waiter's own expiry (onSyncExit): the
+     * externally-woken actor claims the stranded token. A clean replay
+     * diverges here: wall-clock recovery is not replayable. */
     internal func recordResumeClaim(me: Int64): Unit {
         if (inCleanReplay()) {
             diverge() // a Resume-free schedule must not deadlock
@@ -695,11 +536,9 @@ internal abstract class PctBaseScheduler {
         log.logEvent(Resume, me, -1, table.pollCountOf(me))
     }
 
-    /**
-     * Deadlock recovery by an external releaser (medRelease's non-actor
+    /** Deadlock recovery by an external releaser (medRelease's non-actor
      * path): pick a gated actor, hand it the stranded token, and record
-     * the Resume. Returns the revived actor, or -1 when nobody is gated.
-     */
+     * the Resume. Returns the revived actor, or -1 when nobody is gated. */
     internal func externalRevival(): Int64 {
         let to = pickRevival()
         if (to >= 0) {
@@ -708,24 +547,17 @@ internal abstract class PctBaseScheduler {
         return to
     }
 
-    /**
-     * A proven wait-for cycle (the cycle abort): record the Deadlock
-     * marker. Deadlocked schedules are rejected at replay load, so there
-     * is no replay path here.
-     */
+    /** A proven wait-for cycle (the cycle abort): record the Deadlock
+     * marker. Deadlocked schedules are rejected at replay load. */
     internal func recordProvenDeadlock(me: Int64): Unit {
         log.logEvent(Deadlock, me, -1, table.pollCountOf(me))
         resetStarvation()
     }
 
-    /**
-     * Arm a virtual timer for a finite wait: the caller (the coordinator's
-     * timed mediated paths — a timed condition wait, a timed future join,
-     * a virtual sleep) is parked `Waiting` on `key`; the deadline is fixed
-     * at the wait's entry (a barging re-wait never re-arms, so it cannot
-     * extend). `nanos` is the wait's budget in logical nanoseconds
-     * (Int64.Max = untimed, never armed).
-     */
+    /** Arm a virtual timer for a finite wait: the caller is parked Waiting
+     * on `key`; `nanos` is the budget in logical nanoseconds (Int64.Max =
+     * untimed, never armed). The deadline is fixed at the wait's entry; a
+     * barging re-wait never re-arms, so it cannot extend. */
     internal func armTimer(me: Int64, key: Object, nanos: Int64): Unit {
         if (nanos == Int64.Max) {
             return
@@ -733,32 +565,20 @@ internal abstract class PctBaseScheduler {
         clock.arm(me, key, nanos)
     }
 
-    /**
-     * The armed-timer list's high-water mark for this window (a
-     * diagnostic carried into the recorded schedule): bounded by the
-     * waiter count after the clock's arm-time purge, unbounded without
-     * it. LOCK HELD (like every clock access).
-     */
+    /** The armed-timer list's high-water mark for this window (a diagnostic
+     * in the recorded schedule). LOCK HELD, like every clock access. */
     internal func timersHighWater(): Int64 {
         return clock.armedHighWater()
     }
 
-    /**
-     * The quiescence fire decision, consulted by the strand paths of the
-     * transfer decisions before stranding: when a virtual timer is live,
-     * advance the clock to its deadline and fire it — the waiter is
-     * flipped out of its timed `Waiting` park to `Gated` (wait key
-     * cleared, wait-for edge dropped with it), marked timer-fired, the
-     * `Timer` event recorded, and the fired actor returned as a direct
-     * grant target (the strand-recovery precedent — the fired waiter is
-     * the one new runnable actor). A clean replay consumed its recorded
-     * counterpart first (kind + from; the earliest-live pick is
-     * deterministic, so a faithful replay finds the same entry); a
-     * mismatch diverges and the fire proceeds fresh, exactly like any
-     * other diverged decision. Returns -1 when no live timer exists
-     * (the caller strands). No RNG draws, so replays cannot desync.
-     * Single earliest deadline, ties by lowest slot. LOCK HELD.
-     */
+    /** The quiescence fire decision, consulted by the strand paths before
+     * stranding: advance the clock to the earliest live timer (ties by
+     * lowest slot), flip its waiter Waiting -> Gated (wait key and edge
+     * dropped), mark it timer-fired, record the `Timer` event, and return
+     * it as a direct grant target. A clean replay consumes its recorded
+     * counterpart first (the pick is deterministic, so a faithful replay
+     * finds the same entry); a mismatch diverges and the fire proceeds
+     * fresh. -1 when no live timer exists. No RNG draws. LOCK HELD. */
     internal func fireTimer(): Int64 {
         let e = clock.earliestValid(table) ?? return -1
         if (inCleanReplay()) {
@@ -785,20 +605,17 @@ internal abstract class PctBaseScheduler {
         return log.loadForReplay(schedule, expectedActorCount)
     }
 
-    /** The reported schedule's event payload (the coordinator's buildSchedule). */
+    /** The reported schedule's events (for the coordinator's buildSchedule). */
     internal func scheduleEventsSnapshot(): Array<PctEvent> {
         return log.eventsSnapshot()
     }
 
-    /** The reported schedule's divergence flag (the coordinator's buildSchedule). */
+    /** The reported schedule's divergence flag (for buildSchedule). */
     internal func scheduleDiverged(): Bool {
         return log.isDiverged()
     }
 
-    // ------------------------------------------------------------------
-    // Grant picks (pure functions of the table's gated set + priorities;
-    // shared building blocks for the policy hooks).
-    // ------------------------------------------------------------------
+    // --- Grant picks (pure functions of the table; hook building blocks) ---
 
     /** Highest-priority `Gated` actor (block/done/release picks). */
     protected func pickNextGated(): Int64 {
@@ -835,9 +652,8 @@ internal abstract class PctBaseScheduler {
         return best
     }
 
-    /** Longest-gated (oldest park) `Gated` actor other than `me`
-     * (fair-mode yields). Gate order is the monotone stamp of each
-     * park-into-Gated — see PctActorTable.gateSeqOf. */
+    /** Longest-gated `Gated` actor other than `me`, by the park stamp of
+     * PctActorTable.gateSeqOf (fair-mode yields). */
     protected func pickOldestGatedOther(me: Int64): Int64 {
         var best: Int64 = -1
         var bestSeq: UInt64 = UInt64.Max // cjlint-ignore !G.VAR.02 the variable threads state across loop/algorithm iterations (accumulator or framework context); narrowing its scope would change semantics

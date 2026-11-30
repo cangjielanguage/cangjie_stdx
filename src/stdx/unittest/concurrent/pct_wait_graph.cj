@@ -11,45 +11,27 @@ package stdx.unittest.concurrent
 import std.collection.ArrayList
 
 /**
- * The wait-for graph of one PCT iteration
- * (pct_coordinator.cj owns and drives it) — the deadlock DETECTION half
- * of the cycle abort only. The abort itself (waving the parked actors,
- * stranding the token, throwing the unwind) is the coordinator's
- * protocol action.
- *
- * The graph: an edge X -> Y means "Y must act (release the key / complete
- * the future) before X can proceed" — a necessary condition, which is
- * what makes a cycle a proof. Edges come from parked waiters (the actor
- * table's wait registration: key + edge kind, recorded at park time)
- * pointing at tracked holders (this component's holderKeys/holderEntries,
- * maintained by the acquire/release paths) or at a joined future's owner
- * child. The walk only continues through Waiting actors: a Gated/Running
- * target will act (no deadlock through it) and a runtime-parked (timed)
- * target returns on its own timeout. Every tracked holder genuinely
- * acquired through the coordinator and has not released since (acquire
- * tracking is a subset of reality: tryLock/timed successes are
- * invisible), so edges are never spurious — limitations (rogue non-actor
- * unlocks aside) are false negatives only.
+ * The wait-for graph of one PCT iteration — the deadlock DETECTION half
+ * of the cycle abort (the abort itself is the coordinator's). An edge
+ * X -> Y means "Y must act (release the key, complete the future) before
+ * X can proceed" — a necessary condition, which makes a cycle a proof.
+ * Edges run from a parked waiter's registration (key + edge kind) to the
+ * tracked holders below or to a joined future's owner child; the walk
+ * continues only through Waiting actors (anything else will act on its own).
  *
  * LOCK CONTRACT: this class is NOT thread-safe on its own. Every method
  * is called by the coordinator under its lock.
  */
 
 /**
- * The edge semantics of a parked actor's wait, recorded at park time and
- * consulted by the cycle detector.
- *
- *  - `NoEdge`: the wait's progress is not tied to any tracked holder (a
- *    condition wait — the notifier is whoever runs next — or a semaphore
- *    acquire, whose any-releaser semantics admit no necessary-condition
- *    edge). The actor can still be the TARGET of other actors' edges (it
- *    may hold keys while parked).
- *  - `Exclusive`: one tracked holder blocks the wait (mutex/monitor
- *    acquire, the Mesa re-acquire).
- *  - `AllHolders`: every tracked holder must release (ReadWriteLock).
- *  - `Future`: the wait is a mediated join (a retained route with no
- *    producer today); the edge target is the future's owner child (its
- *    `childExit` is the flip).
+ * The edge semantics of a parked actor's wait, recorded at park time.
+ *  - `NoEdge`: no tracked holder is necessary (a condition wait, or a
+ *    semaphore acquire — any releaser suffices); the actor may still be
+ *    the target of edges, since it can hold keys while parked.
+ *  - `HoldExclusive`: one tracked holder blocks the wait (mutex/monitor
+ *    acquire, the Mesa re-acquire); `HoldAll`: all of them (ReadWriteLock).
+ *  - `JoinFuture`: a mediated join (a retained route with no producer
+ *    today); the target is the future's owner child (its `childExit`).
  */
 internal enum PctWaitEdgeKind <: Equatable<PctWaitEdgeKind> {
     | NoEdge
@@ -70,16 +52,14 @@ internal enum PctWaitEdgeKind <: Equatable<PctWaitEdgeKind> {
 }
 
 internal class PctWaitForGraph {
-    // Tracked lock ownership, the wait-for graph's holder side. Parallel
-    // lists: distinct keys (refEq) and, per key, flat [actor, holdCount]
-    // pairs. Every actor acquire that the coordinator sees (medAcquire's
-    // under-lock probe) adds a count; every release it sees (medRelease,
-    // the condition wait's one-level drop) removes one; a non-actor
-    // release forgets the key's holders entirely. The tracked set is
-    // therefore a subset of the real holders (acquires through
-    // tryLock/timed paths are invisible — false negatives only, never
-    // false edges), which keeps every recorded edge a necessary condition
-    // for the waiter's progress and every detected cycle a true deadlock.
+    // Tracked lock ownership, the holder side of the graph: parallel
+    // lists of distinct keys (refEq) and, per key, flat [actor, count]
+    // pairs. An acquire the coordinator sees adds a count, a release it
+    // sees removes one (the condition wait drops one level), a non-actor
+    // release zeroes the key. The tracked set is a subset of the real
+    // holders (tryLock/timed acquires are invisible), so every edge is a
+    // necessary condition and every detected cycle a true deadlock; the
+    // gaps only cost false negatives.
     private let holderKeys = ArrayList<Object>()
     private let holderEntries = ArrayList<ArrayList<Int64>>()
 
@@ -89,12 +69,8 @@ internal class PctWaitForGraph {
         this.table = table
     }
 
-    /**
-     * The acquire-semantics -> edge-kind mapping (the wrappers classify
-     * how a key's holders block waiters; see PctAcquireSemantics in
-     * pct_schedule.cj). Semaphore acquires admit no necessary-condition edge
-     * (any releaser suffices).
-     */
+    /** Acquire semantics -> edge kind; a semaphore acquire admits no
+     * necessary-condition edge (any releaser suffices). */
     internal func edgeKindFor(semantics: PctAcquireSemantics): PctWaitEdgeKind {
         match (semantics) {
             case Exclusive => HoldExclusive
@@ -103,9 +79,7 @@ internal class PctWaitForGraph {
         }
     }
 
-    // ------------------------------------------------------------------
-    // Tracked ownership (the holder side).
-    // ------------------------------------------------------------------
+    // --- Tracked ownership (the holder side) ---
 
     private func holderIndex(key: Object): Int64 {
         var i: Int64 = 0
@@ -139,11 +113,7 @@ internal class PctWaitForGraph {
         entries.add(1)
     }
 
-    /**
-     * Drop one (reentrant) hold of `key` by actor `me` (a release). Zero
-     * counts stay in place — holderActors filters them — so the pair list
-     * only ever grows, like every other per-iteration table.
-     */
+    /** Drop one hold; zero counts stay in place (holderActors filters them). */
     internal func holderRemove(key: Object, me: Int64): Unit {
         let idx = holderIndex(key)
         if (idx < 0) {
@@ -193,13 +163,10 @@ internal class PctWaitForGraph {
         return res.toArray()
     }
 
-    // ------------------------------------------------------------------
-    // The waiter side + the cycle search.
-    // ------------------------------------------------------------------
+    // --- The waiter side + the cycle search ---
 
-    // The wait-edge targets of a parked actor: who must act before it can
-    // proceed. Empty for NoEdge waits and for untracked/non-attributeable
-    // holders (the sound-under-approximation cases).
+    // Who must act before parked actor `a` can proceed; empty for NoEdge
+    // waits and for untracked or ambiguous holders (the sound cases).
     private func edgeTargets(a: Int64): Array<Int64> {
         if (!table.isWaiting(a)) {
             return []
@@ -210,7 +177,6 @@ internal class PctWaitForGraph {
         }
         let key = table.waitKeyOf(a) ?? return []
         if (kind == JoinFuture) {
-            // The mediated-join edge (a retained route; no producer today).
             if (let Some(owner) <- table.liveChildOwner(key)) {
                 return [owner]
             }
@@ -228,27 +194,22 @@ internal class PctWaitForGraph {
 
     /**
      * The cycle check at park time: does `me`'s fresh wait edge close a
-     * wait-for cycle back to `me`? A cycle proves a deadlock — every
-     * member waits on a necessary action of the next, so none can ever
-     * act (the only legitimate breakers are the cycle members themselves,
-     * all parked; timed parks elsewhere return on their own timeouts and
-     * cannot release a key they do not hold; a rogue non-actor unlock is
-     * the documented pathological exception). Returns the actor path of
-     * the cycle (starting and ending at `me`).
+     * cycle back to `me`? A cycle proves a deadlock: every member waits on
+     * a necessary action of the next, the only legitimate breakers are the
+     * parked members themselves, and timed parks elsewhere hold no key to
+     * release — a rogue non-actor unlock is the one pathological exception.
+     * Returns the cycle's actor path, starting and ending at `me`.
      */
     internal func detectCycle(me: Int64): ?Array<Int64> { // cjlint-ignore !G.FUN.01 single cohesive algorithm block; splitting it would scatter the invariant across helpers without simplifying any step
-        // A self-edge — me waiting on a key it already holds, the
-        // non-reentrant self-deadlock — is a one-actor cycle. Check it
-        // before the cheap gate below: the gate requires another waiting
-        // actor, so a lone self-deadlock would otherwise degrade into an
-        // undiagnosed hang instead of a reported cycle.
+        // A self-edge (me waits on a key it holds) is a one-actor cycle;
+        // checked before the gate below, which needs another Waiting actor:
+        // a lone self-deadlock would else hang unreported.
         for (t in edgeTargets(me)) {
             if (t == me) {
                 return Some([me, me])
             }
         }
-        // Cheap gate: a cycle needs at least one OTHER Waiting actor
-        // carrying a live edge kind.
+        // Cheap gate: a cycle needs another Waiting actor with a live edge.
         var anyCandidate = false
         var i: Int64 = 0
         while (i < table.slotCount()) {
@@ -261,8 +222,7 @@ internal class PctWaitForGraph {
         if (!anyCandidate) {
             return None
         }
-        // BFS from me's edge targets; parent[t] is the actor whose
-        // wait-edge reached t (reconstruct the cycle through it).
+        // BFS from me's targets; parent[t] is the actor whose edge reached t.
         let parent = Array<Int64>(table.slotCount(), { _ => -1 })
         let seen = Array<Bool>(table.slotCount(), { _ => false }) // cjlint-ignore !G.VAR.02 the variable threads state across loop/algorithm iterations (accumulator or framework context); narrowing its scope would change semantics
         let queue = ArrayList<Int64>()

@@ -28,22 +28,13 @@ protected class ScenarioRunner<S> {
     protected ScenarioRunner(private let scenario: ConcurrentScenario<S>) {}
 
     // The current iteration's actor recorders — the iteration's actors:
-    // composed upfront against the fresh state by beginActors (the
-    // windowed engines, at each window's start — for DPOR before the
-    // sync-key boundary, so the composition stays in the schedule's
-    // STATE phase), or collected from the actor threads after the drain
-    // by executeActors (stress). The window machinery and the helpers
-    // below read them here. The slot is per runner, and a runner serves
-    // one iteration at a time: the windowed engines are strictly
-    // sequential, and parallel stress gives every dispatched iteration
-    // its own runner (see StressEngine.executeIterationsParallel).
+    // composed upfront against the fresh state
     private var actors: ?ArrayList<ActorRecorder<S>> = None
 
     protected func executeIterationsWithCallback(
         iterations: Int64,
         callback!: (ScenarioIterationResult, Int64) -> Bool,
     ): Unit {
-        // The engines (scenario_engine.cj) own the mode-specific loops.
         let engine: ModeEngine<S> = match (scenario.testMode) {
             case Stress => StressEngine<S>(this, scenario, parallel: scenario.parallelIterations)
             case PCT => PctEngine<S>(this, scenario)
@@ -144,9 +135,7 @@ protected class ScenarioRunner<S> {
         actors.getOrThrow() // cjlint-ignore !G.ERR.03 invariant-guarded extraction: beginActors precedes every window by construction; None would be a framework bug where throwing is the intended behavior
     }
 
-    // Every actor's invocations go into the history, including a partially
-    // unwound actor's completed operations and an actor without operations:
-    // its empty slot keeps the actor set dense (actorCount is the key count).
+    // Save actor's invocations into the history
     internal func recordActorHistory(history: ConcurrentHistory): Unit {
         let recorders = actors.getOrThrow() // cjlint-ignore !G.ERR.03 invariant-guarded extraction: every caller runs after the iteration's actors exist (beginActors, or executeActors's drain); None would be a framework bug where throwing is the intended behavior
         for (i in 0..recorders.size) {
@@ -191,12 +180,7 @@ protected class ScenarioRunner<S> {
         return false
     }
 
-    // The stress mode's actor execution: every actor on its own thread
-    // behind the start barrier. Futures are drained in spawn order (actor
-    // order), so the collected recorders become the iteration's actors,
-    // indexed by actor. An operation exception or an Error rejects its
-    // future and propagates out of the drain; StressEngine.runIteration
-    // converts it into the failed-iteration result.
+    // The stress mode's actor execution.
     internal func executeActors(state: S, backoffGen: BackoffGenerator): ConcurrentHistory {
         let barrier = Barrier(scenario.threadCount + 1)
         let startSignal = HBClockCounter()
@@ -267,11 +251,7 @@ protected class ScenarioRunner<S> {
 
     // The verify/consistency tail shared by all three modes (stress,
     // PCT and DPOR): the after/verify blocks plus the consistency
-    // validator, with the Exception and Error family brackets converting
-    // a throw into the iteration's failed verdict in place (the exception
-    // rides in the validator result; the full actor rows are preserved).
-    // The composition is never-lowering: the incoming `failed` flag can
-    // only be raised here, never cleared.
+    // validator.
     internal func runValidationTail(
         state: S,
         history: ConcurrentHistory,

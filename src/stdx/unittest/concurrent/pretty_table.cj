@@ -14,15 +14,10 @@ import std.collection.ArrayList
 import std.collection.HashSet
 import std.collection.count
 
-// Adapted from std.unittest's PrettyTable: the only change beyond the
-// package line is displaySize — upstream computes rune widths through the
-// module-protected std.unittest.common.TextWidth extension, which is
-// unreachable from module stdx, so the (identical) width logic is inlined
-// below (the ranges follow libc's wcwidth, as upstream).
+// Adapted from std.unittest's PrettyTable; the only change beyond the
+// package line is displaySize (std.unittest.common.TextWidth is unreachable).
 
-// The std.collection-internal two-argument Int64 max (mirrors its
-// implementation exactly); std.core only exposes the variadic-Array form,
-// and the internal std.collection symbol is not importable here.
+// Mirrors the non-importable std.collection-internal two-argument Int64 max.
 private func maxInt64(a: Int64, b: Int64): Int64 {
     return if (a >= b) {
         a
@@ -88,9 +83,7 @@ class PrettyTable <: PrettyPrintable {
     }
 
     private func displaySize(str: String): Int64 {
-        // We assume ambiguous width as half width. Such symbols are quite rare.
-        // However TerminalPrinter will be able to handle one of such characters being full width by overwriting trailing space.
-        // For example, this can happen for `±` which has ambiguous width and actual width depends on a specific font being used.
+        // Ambiguous-width runes count as width 1; wider ones overwrite padding.
         str.runes()
             .map { r: Rune => runeWidth(r) }
             .fold(0) { a, b => a + b }
