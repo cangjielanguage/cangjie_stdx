@@ -190,6 +190,37 @@ enum H2Error {
             }
         }
     }
+
+    /* Inverse of `code`. Codes that RFC 9113 does not define are extension
+     * codes: they have no enum member, so callers that must report the peer's
+     * exact code keep the raw UInt32 alongside this value. */
+    static func fromCode(code: UInt32): ?H2Error {
+        match (code) {
+            case 0 => Some(NoError)
+            case 1 => Some(ProtocolError)
+            case 2 => Some(InternalError)
+            case 3 => Some(FlowControlError)
+            case 4 => Some(SettingsTimeout)
+            case 5 => Some(StreamClosed)
+            case 6 => Some(FrameSizeError)
+            case 7 => Some(RefusedStream)
+            case 8 => Some(Cancel)
+            case 9 => Some(CompressionError)
+            case 10 => Some(ConnectError)
+            case 11 => Some(EnhanceYourCalm)
+            case 12 => Some(InadequateSecurity)
+            case 13 => Some(Http_1_1_Required)
+            case _ => None
+        }
+    }
+}
+
+/* Maps a RST_STREAM error code received from the peer onto H2Error.
+ * Delegates to H2Error.fromCode so the enum stays the single source of truth for
+ * the code-to-member mapping; extension codes fall back to InternalError and the
+ * caller keeps the raw UInt32 for the message. */
+func codeOf(code: UInt32): H2Error {
+    return H2Error.fromCode(code) ?? InternalError
 }
 
 enum Status <: ToString & Equatable<Status> {

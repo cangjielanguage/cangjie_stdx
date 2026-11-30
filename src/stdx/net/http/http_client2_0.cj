@@ -347,13 +347,15 @@ class HttpClientEngine2 {
                 httpLogWarn(logger,
                     "[HttpClientEngine2#startReceiveLoop] connection exception occurred in read thread: ${e.message}")
                 if (!quit.load()) {
-                    close(code: e.h2Error, msg: e.message)
+                    // a broken connection has nothing left to drain: tear it
+                    // down at once instead of waiting out the graceful delay
+                    close(code: e.h2Error, msg: e.message, graceful: false)
                 }
             } catch (e: Exception) {
                 httpLogWarn(logger,
                     "[HttpClientEngine2#startReceiveLoop] exception occurred in read thread: ${e.message}")
                 if (!quit.load()) {
-                    close(code: H2Error.InternalError, msg: e.message)
+                    close(code: H2Error.InternalError, msg: e.message, graceful: false)
                 }
             }
         }
@@ -392,7 +394,7 @@ class HttpClientEngine2 {
                 stream?.close(e.h2Error)
             } catch (e: HttpConnectionException) {
                 httpLogWarn(logger, "[HttpClientEngine2#sendRequestFrames] connection exception occurred: ${e.message}")
-                close(code: e.h2Error, msg: e.message)
+                close(code: e.h2Error, msg: e.message, graceful: false)
             } catch (e: ConnectionException | SocketException) {
                 if (!quit.load()) {
                     shutdown()
@@ -405,7 +407,7 @@ class HttpClientEngine2 {
             } catch (e: Exception) {
                 httpLogWarn(logger,
                     "[HttpClientEngine2#sendRequestFrames] exception occurred in write thread: ${e.message}")
-                close(code: H2Error.InternalError, msg: e.message)
+                close(code: H2Error.InternalError, msg: e.message, graceful: false)
                 throw e
             }
         }
@@ -495,7 +497,7 @@ class HttpClientEngine2 {
         } catch (e: HttpConnectionException) {
             httpLogWarn(logger,
                 "[HttpClientEngine2#receiveResponse] connection exception occurred when reading response: ${e}")
-            close(code: e.h2Error, msg: e.message)
+            close(code: e.h2Error, msg: e.message, graceful: false)
             throw HttpException("Error occurred when reading frames.")
         } catch (e: ConnectionException | SocketException) {
             if (!quit.load()) {
@@ -623,7 +625,7 @@ class HttpClientEngine2 {
             stream.postProcess(frame)
         } catch (e: HttpConnectionException) {
             httpLogWarn(logger, "[HttpClientEngine2#processStream] connection exception occurred: ${e}")
-            close(code: e.h2Error, msg: e.message)
+            close(code: e.h2Error, msg: e.message, graceful: false)
             throw e
         } catch (e: HttpStreamException) {
             httpLogWarn(logger, "[HttpClientEngine2#processStream] stream exception occurred: ${e}")
@@ -734,7 +736,7 @@ class HttpClientEngine2 {
             httpLogDebug(logger, "[HttpClientEngine2#receive] start construct response of stream ${stream.streamId}")
             response = stream.constructResponse()
         } catch (e: HttpConnectionException) {
-            close(code: e.h2Error, msg: e.message)
+            close(code: e.h2Error, msg: e.message, graceful: false)
             throw HttpException("Transport error on connection: ${e.message}")
         } catch (e: HttpStreamException) {
             stream.close(e.h2Error)
@@ -774,12 +776,14 @@ class HttpClientEngine2 {
         close(msg: "Connection terminated by client.")
     }
 
-    private func close(code!: H2Error = NoError, msg!: ?String = None) {
+    private func close(code!: H2Error = NoError, msg!: ?String = None, graceful!: Bool = true) {
         httpLogDebug(logger,
             "[HttpClientEngine2#close] HTTP/2 Client closed, error code is ${code.code} , msg is ${msg ?? ""}")
         sendGoaway(this.lastStreamId.load(), code, debugMsg: msg)
-        // wait 1s to make sure server can receive the goaway
-        sleep(Duration.second)
+        if (graceful) {
+            // wait 1s to make sure server can receive the goaway
+            sleep(Duration.second)
+        }
         shutdown()
     }
 
@@ -790,8 +794,9 @@ class HttpClientEngine2 {
         settingsWaitingQueue.close()
         pingWaitingqueue.close()
         outputQueue.close()
-        // close connection
-        conn.close()
+        // wake the readers of every in-flight stream first: closing the
+        // transport may take the graceful TLS shutdown delay, and nobody should
+        // wait for it when the stream is already dead.
         synchronized(streamsLock) {
             for ((_, stream) in streams) {
                 if (stream.status == Closed) {
@@ -809,6 +814,8 @@ class HttpClientEngine2 {
         remoteWindowMonitor.lock()
         remoteWindowMonitor.notifyAll()
         remoteWindowMonitor.unlock()
+        // close connection
+        conn.close()
     }
 
     /*
@@ -877,7 +884,7 @@ class HttpClientEngine2 {
             case _ =>
                 httpLogWarn(logger,
                     "[HttpClientEngine2#postProcessGlobalFrame] received unexpected global frame: ${frame}")
-                close(code: ProtocolError, msg: "unknown global frame")
+                close(code: ProtocolError, msg: "unknown global frame", graceful: false)
         }
     }
 

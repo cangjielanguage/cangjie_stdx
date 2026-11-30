@@ -32,6 +32,8 @@ class TlsRawSocket <: IOStream & Resource & ToString {
     private var disposed = false
     private var shutdownStarted = false
     private var pendingRead = 0
+    /* Whether the first record of this connection has been type-checked. */
+    private var firstRecordChecked = false
     private let exceptionData: CPointer<ExceptionData>
 
     private let bytesProcessed: CPointer<UIntNative> // data bytes read/written
@@ -166,6 +168,7 @@ class TlsRawSocket <: IOStream & Resource & ToString {
                     while (!tryHandshake()) {
                         flush()
                         fill()
+                        checkFirstRecordType()
                     }
                 } catch (e: Exception) {
                     try {
@@ -440,6 +443,51 @@ class TlsRawSocket <: IOStream & Resource & ToString {
                     exceptionData)
             }
         }
+    }
+
+    /**
+     * Rejects a first record whose content type is not one of the four defined
+     * by TLS (change_cipher_spec 20, alert 21, handshake 22, application_data 23).
+     *
+     * Without this check such a record is handed to the native layer, which then
+     * cannot see a record at all: a first byte with the high bit set makes it look
+     * like a two-byte SSLv2 length, so the library waits for a body that will never
+     * arrive and neither alerts nor closes. RFC 8446 5.2 requires
+     * unexpected_message followed by connection termination.
+     */
+    private func checkFirstRecordType(): Unit {
+        if (firstRecordChecked) {
+            return
+        }
+        let data = synchronized(sslLock) {
+            readBuffer.data
+        }
+        if (data.size == 0) {
+            return
+        }
+        firstRecordChecked = true
+        if (data[0] == 20 || data[0] == 21 || data[0] == 22 || data[0] == 23) {
+            return
+        }
+        // Only a value with the high bit set is mishandled by the native layer:
+        // it is then misread as a two-byte SSLv2 record length, so the handshake
+        // waits for a body that never arrives and neither alerts nor closes.
+        // Every other unknown type follows the normal record path and is already
+        // rejected there with unexpected_message, and plaintext traffic on this
+        // port gets its own specific handshake error, both of which callers rely
+        // on -- leave those cases untouched.
+        if (data[0] < 0x80) {
+            return
+        }
+        // The record layer was never established, so the alert goes out in plaintext.
+        try {
+            let alert: Array<Byte> = [21, 3, 3, 0, 2, 2, 10]
+            socket.write(alert)
+            socket.flush()
+        } catch (_: Exception) {
+            ()
+        }
+        throw TlsException("Invalid TLS record content type '${data[0]}' in the first record.")
     }
 
     private func fill(): Unit {
