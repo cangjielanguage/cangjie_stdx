@@ -15,6 +15,26 @@ import std.sync.{Monitor, AtomicInt64, AtomicUInt32}
 import std.convert.Parsable
 import stdx.log.Logger
 
+enum ClientInitialHeadersState {
+    | InitialHeadersPending
+    | InitialHeadersWriting
+    | InitialHeadersSent
+    | InitialHeadersRejected
+    | InitialHeadersRejectedAfterClaim
+    | InitialHeadersPeerReset
+    | InitialHeadersFailed
+    | InitialHeadersLocallyAborted
+    | InitialHeadersBodyStarted
+}
+
+enum ClientRequestBodyAction {
+    | ClientRequestBodyWrite
+    | ClientRequestBodySkip
+    | ClientRequestBodyRetry
+    | ClientRequestBodyFail
+}
+
+
 class ClientStream {
     let streamId: UInt32
     let engine: HttpClientEngine2
@@ -35,6 +55,8 @@ class ClientStream {
     var response: ?HttpResponse = None
     // set true if request contains "expect: 100-continue" & request have body
     var expectContinuation: Bool = false
+    var requestHasTrailer: Bool = false
+    var requestBodySize: Int64 = -1
     // sync for 100-continue
     let continueMonitor: Monitor = Monitor()
     var respHasTrailer = false
@@ -52,6 +74,7 @@ class ClientStream {
     var readTimer = HttpTimer.empty
     var writeTimer = HttpTimer.empty
     var timeout: ?HttpTimeoutException = None
+    var requestWriteFinished: Bool = false
     // error code of the RST_STREAM that terminated this stream, surfaced to
     // whoever is blocked reading the response instead of a bare "closed".
     // resetCode keeps the peer's numeric code: known codes map onto resetError,
@@ -59,6 +82,7 @@ class ClientStream {
     // reported as code 2 in the message.
     var resetError: ?H2Error = None
     var resetCode: ?UInt32 = None
+    var initialHeadersState: ClientInitialHeadersState = InitialHeadersPending
 
     init(streamId: UInt32, engine: HttpClientEngine2) {
         this.streamId = streamId
@@ -74,10 +98,209 @@ class ClientStream {
         }
     }
 
+    func claimInitialHeaders(): ClientInitialHeadersState {
+        remoteWindowMonitor.lock()
+        match (initialHeadersState) {
+            case InitialHeadersPending => initialHeadersState = InitialHeadersWriting
+            case _ => ()
+        }
+        let state = initialHeadersState
+        remoteWindowMonitor.unlock()
+        return state
+    }
+
+    func completeInitialHeaders(): ClientInitialHeadersState {
+        remoteWindowMonitor.lock()
+        match (initialHeadersState) {
+            case InitialHeadersWriting => initialHeadersState = InitialHeadersSent
+            case _ => ()
+        }
+        let state = initialHeadersState
+        remoteWindowMonitor.notifyAll()
+        remoteWindowMonitor.unlock()
+        return state
+    }
+
+
+    func waitForInitialHeaders(): Bool {
+        remoteWindowMonitor.lock()
+        while (true) {
+            match (initialHeadersState) {
+                case InitialHeadersPending => remoteWindowMonitor.wait()
+                case InitialHeadersWriting => remoteWindowMonitor.wait()
+                case _ => break
+            }
+        }
+        let state = initialHeadersState
+        let writeTimeout = timeout
+        remoteWindowMonitor.unlock()
+        match (state) {
+            case InitialHeadersSent | InitialHeadersPeerReset => return true
+            case InitialHeadersRejected | InitialHeadersRejectedAfterClaim => return false
+            case _ =>
+                if (let Some(t) <- writeTimeout) {
+                    throw t
+                }
+                throw HttpException(
+                    "HTTP/2 request stream '${streamId}' failed before the request body was sent.")
+        }
+    }
+
+
+    func rejectInitialHeadersOnGoaway(): (ClientInitialHeadersState, Bool) {
+        remoteWindowMonitor.lock()
+        var closeStream = false
+        match (initialHeadersState) {
+            case InitialHeadersPending =>
+                initialHeadersState = InitialHeadersRejected
+            case InitialHeadersWriting | InitialHeadersSent | InitialHeadersBodyStarted |
+                InitialHeadersPeerReset =>
+                initialHeadersState = InitialHeadersRejectedAfterClaim
+                closeStream = true
+            case _ => ()
+        }
+        let state = initialHeadersState
+        remoteWindowMonitor.notifyAll()
+        remoteWindowMonitor.unlock()
+        return (state, closeStream)
+    }
+
+
+    func failInitialHeaders(localAbort!: Bool): Unit {
+        remoteWindowMonitor.lock()
+        match (initialHeadersState) {
+            case InitialHeadersRejected | InitialHeadersRejectedAfterClaim |
+                InitialHeadersPeerReset | InitialHeadersLocallyAborted => ()
+            case _ =>
+                if (localAbort) {
+                    initialHeadersState = InitialHeadersLocallyAborted
+                } else {
+                    initialHeadersState = InitialHeadersFailed
+                }
+        }
+        remoteWindowMonitor.notifyAll()
+        remoteWindowMonitor.unlock()
+    }
+
+    func handlePeerReset(errorCode: UInt32): Unit {
+        remoteWindowMonitor.lock()
+        resetCode = errorCode
+        resetError = codeOf(errorCode)
+        match (initialHeadersState) {
+            case InitialHeadersWriting | InitialHeadersSent | InitialHeadersBodyStarted |
+                InitialHeadersPeerReset =>
+                initialHeadersState = InitialHeadersPeerReset
+            case InitialHeadersFailed =>
+                if (errorCode == NoError.code && timeout.isNone()) {
+                    initialHeadersState = InitialHeadersPeerReset
+                }
+            case InitialHeadersRejected | InitialHeadersRejectedAfterClaim |
+                InitialHeadersLocallyAborted => ()
+            case _ => initialHeadersState = InitialHeadersFailed
+        }
+        remoteWindowMonitor.notifyAll()
+        remoteWindowMonitor.unlock()
+    }
+
+    func markRequestBodyStarted(): ClientRequestBodyAction {
+        remoteWindowMonitor.lock()
+        let action = match (initialHeadersState) {
+            case InitialHeadersSent =>
+                initialHeadersState = InitialHeadersBodyStarted
+                ClientRequestBodyWrite
+            case InitialHeadersPeerReset => ClientRequestBodySkip
+            case InitialHeadersRejected | InitialHeadersRejectedAfterClaim => ClientRequestBodyRetry
+            case _ => ClientRequestBodyFail
+        }
+        remoteWindowMonitor.unlock()
+        return action
+    }
+
+    func isGoawayRejected(): Bool {
+        remoteWindowMonitor.lock()
+        let rejected = match (initialHeadersState) {
+            case InitialHeadersRejected | InitialHeadersRejectedAfterClaim => true
+            case _ => false
+        }
+        remoteWindowMonitor.unlock()
+        return rejected
+    }
+
+    func isPeerReset(): Bool {
+        remoteWindowMonitor.lock()
+        let peerReset = match (initialHeadersState) {
+            case InitialHeadersPeerReset => true
+            case _ => false
+        }
+        remoteWindowMonitor.unlock()
+        return peerReset
+    }
+
+    func expireWriteTimeout(error: HttpTimeoutException): Bool {
+        remoteWindowMonitor.lock()
+        var shouldTimeout = false
+        if (!requestWriteFinished) {
+            shouldTimeout = match (initialHeadersState) {
+                case InitialHeadersRejected | InitialHeadersRejectedAfterClaim |
+                    InitialHeadersPeerReset | InitialHeadersFailed |
+                    InitialHeadersLocallyAborted => false
+                case _ =>
+                    timeout = Some(error)
+                    initialHeadersState = InitialHeadersLocallyAborted
+                    true
+            }
+        }
+        remoteWindowMonitor.notifyAll()
+        remoteWindowMonitor.unlock()
+        return shouldTimeout
+    }
+
+    func completeRequestWrite(): ?HttpTimeoutException {
+        remoteWindowMonitor.lock()
+        requestWriteFinished = true
+        let writeTimeout = timeout
+        remoteWindowMonitor.unlock()
+        return writeTimeout
+    }
+
+    private func cleanupFailedRequestWrite(): Unit {
+        if (isGoawayRejected()) {
+            discardRequestStream()
+        } else if (isPeerReset()) {
+            discardBufferedResponseData()
+        } else {
+            close(Cancel)
+        }
+    }
+
+    func shouldStopRequestBody(): Bool {
+        remoteWindowMonitor.lock()
+        let shouldStop = match (initialHeadersState) {
+            case InitialHeadersRejected | InitialHeadersRejectedAfterClaim |
+                InitialHeadersPeerReset | InitialHeadersFailed |
+                InitialHeadersLocallyAborted => true
+            case _ => false
+        }
+        remoteWindowMonitor.unlock()
+        return shouldStop
+    }
+
+
+    func discardRequestStream(): Unit {
+        status = Closed
+        writeTimer.cancel()
+        readTimer.cancel()
+        closeConn()
+        engine.purgeStream(streamId)
+    }
+
+
     /**************************************** encode request & decode response ****************************************/
     /* this func should be called only once in a stream */
-    func send(req: HttpRequest): Unit {
+    func sendHeaders(req: HttpRequest): Unit {
         request = req
+        requestHasTrailer = !req.trailers.isEmpty()
+        requestBodySize = req.bodySize ?? -1
         match (request?.headers.getFirst("expect") ?? None) {
             case Some(v) =>
                 let isContinue = v == "100-continue"
@@ -90,21 +313,47 @@ class ClientStream {
             start: req.writeTimeout ?? engine.writeTimeout,
             task: {
                 =>
-                    // close stream and throw exception
-                    close(Cancel)
-                    timeout = HttpTimeoutException("Write request timeout.")
+                    let error = HttpTimeoutException("Write request timeout.")
+                    if (expireWriteTimeout(error)) {
+                        close(Cancel)
+                    } else if (isGoawayRejected()) {
+                        discardRequestStream()
+                    }
             }
         )
         try {
-            writeRequest()
+            writeRequestHeaders()
+        } catch (e: Exception) {
+            if (let Some(t) <- timeout) {
+                writeTimer.cancel()
+                throw t
+            }
+            // Avoid sending RST_STREAM for peer-closed or GOAWAY-excluded streams.
+            cleanupFailedRequestWrite()
+            writeTimer.cancel()
+            throw e
+        }
+    }
+
+    func sendBody(): Bool {
+        try {
+            match (engine.beginRequestBody(this)) {
+                case ClientRequestBodyWrite => writeRequestBody()
+                case ClientRequestBodySkip => ()
+                case ClientRequestBodyRetry => return false
+                case ClientRequestBodyFail =>
+                    throw HttpException(
+                        "HTTP/2 request stream '${streamId}' is no longer accepted.")
+            }
+            if (let Some(t) <- completeRequestWrite()) {
+                throw t
+            }
+            return !isGoawayRejected()
         } catch (e: Exception) {
             if (let Some(t) <- timeout) {
                 throw t
             }
-            // the stream failed before/while sending frames: reset it so that
-            // the write thread can advance lastSendId, otherwise later streams
-            // (with larger stream ids) would be blocked in the cache forever
-            close(Cancel)
+            cleanupFailedRequestWrite()
             throw e
         } finally {
             // stop timer after write request
@@ -112,13 +361,15 @@ class ClientStream {
         }
     }
 
-    private func writeRequest(): Unit {
+
+    private func writeRequestHeaders(): Unit {
         httpLogDebug(logger, "[ClientStream#writeRequest] start write request of stream: ${streamId}")
         let req = request ?? throw HttpException("Internal error: request of stream '${streamId}' is None.")
-        let hasTrailer = !req.trailers.isEmpty()
-        let bodySize = req.bodySize ?? -1
+        writeHeaders(requestBodySize == 0 && !requestHasTrailer && req.method != "CONNECT")
+    }
 
-        writeHeaders(bodySize == 0 && !hasTrailer && req.method != "CONNECT")
+    private func writeRequestBody(): Unit {
+        let req = request ?? throw HttpException("Internal error: request of stream '${streamId}' is None.")
         if (expectContinuation) {
             waitContinue()
             match (continueResponse) {
@@ -129,15 +380,19 @@ class ClientStream {
                 case None => () // no 100-continue after timeout
             }
         }
+        if (status == Closed || (engineConn?.quit ?? false)) {
+            return
+        }
+
         httpLogDebug(logger, "[ClientStream#writeRequest] start write body of stream: ${streamId}")
-        if (bodySize != 0) {
+        if (requestBodySize != 0) {
             match (req.body) {
-                case rb: HttpRawBody => writeRawBody(rb, hasTrailer)
-                case body: InputStream => writeNormalBody(body, hasTrailer)
+                case rb: HttpRawBody => writeRawBody(rb, requestHasTrailer)
+                case body: InputStream => writeNormalBody(body, requestHasTrailer)
             }
         }
         httpLogDebug(logger, "[ClientStream#writeRequest] finish write body of stream: ${streamId}")
-        if (hasTrailer) {
+        if (requestHasTrailer) {
             let headers = FieldsList()
             for ((k, v) in req.trailers.map) {
                 headers.add((k.toString(), v.toString()))
@@ -207,6 +462,9 @@ class ClientStream {
         var maxFrameSize = min(Int64(engine.remoteSettings[SettingsMaxFrameSize.code]), remoteWindow.load())
         var firstByteToWrite: ?UInt8 = None
         if (maxFrameSize == 0) {
+            if (status == Closed || (engineConn?.quit ?? false)) {
+                return
+            }
             let probe = Array<UInt8>(1, repeat: 0)
             let len = body.read(probe)
             if (len <= 0) {
@@ -550,19 +808,24 @@ class ClientStream {
 
     /**************************************** status machine ****************************************/
     /* process stream status before write frames */
-    func preProcess(frame: Frame): Unit {
+    func preProcess(frame: Frame): Bool {
         match (frame) {
-            case frame: DataFrame => onDataWrite(frame)
-            case frame: FieldsFrame => onFieldsWrite(frame)
-            case _: RstStreamFrame => onRstWrite()
-            case _: WindowUpdateFrame => ()
+            case frame: DataFrame => return onDataWrite(frame)
+            case frame: FieldsFrame => return onFieldsWrite(frame)
+            case _: RstStreamFrame =>
+                onRstWrite()
+                return true
+            case _: WindowUpdateFrame => return true
             case _ =>
                 close(ProtocolError)
                 throw HttpStreamException(ProtocolError, "Unexpected frame: '${frame}'.")
         }
     }
 
-    private func onDataWrite(frame: DataFrame): Unit {
+    private func onDataWrite(frame: DataFrame): Bool {
+        if (shouldStopRequestBody()) {
+            return false
+        }
         match (status) {
             case Open =>
                 if (frame.streamEnd) {
@@ -573,16 +836,16 @@ class ClientStream {
                     status = Closed
                     engine.purgeStream(streamId)
                 }
-            // the stream was abandoned (user close, write timeout, send failure)
-            // while DATA frames were still pending in the connection output
-            // queue: discard them quietly, RST_STREAM has been sent and the
-            // peer ignores any further frames for this stream
-            case Closed => ()
+            case Closed => return false
             case _ => throw HttpConnectionException(ProtocolError, "Write data in '${status}' status.")
         }
+        return true
     }
 
-    private func onFieldsWrite(frame: FieldsFrame): Unit {
+    private func onFieldsWrite(frame: FieldsFrame): Bool {
+        if (shouldStopRequestBody()) {
+            return false
+        }
         match (status) {
             case Idle =>
                 if (frame.streamEnd) {
@@ -608,19 +871,16 @@ class ClientStream {
                 }
                 status = Closed
                 engine.purgeStream(streamId)
-            // the stream was abandoned (user close, write timeout, send failure)
-            // while headers/trailers were still pending in the connection output
-            // queue: discard them quietly, RST_STREAM has been sent (or nothing
-            // was ever announced to the peer) and the peer ignores further
-            // frames for this stream
-            case Closed => ()
+            case Closed => return false
             case _ => throw HttpConnectionException(ProtocolError,
                 "Headers frame can only be sent in 'Idle', 'Open', or 'HalfClosedRemote' states.")
         }
+        return true
     }
 
     /* write reset come from stream.close, only happen in user thread */
     private func onRstWrite(): Unit {
+        failInitialHeaders(localAbort: true)
         status = Closed
         writeTimer.cancel()
         readTimer.cancel()
@@ -754,17 +1014,12 @@ class ClientStream {
         match (status) {
             case Idle => throw HttpConnectionException(ProtocolError, "Received rstStream frame on idle stream.")
             case _ =>
-                resetCode = frame.errorCode
-                resetError = codeOf(frame.errorCode)
+                handlePeerReset(frame.errorCode)
                 status = Closed
                 writeTimer.cancel()
                 readTimer.cancel()
-                // NOTE: do NOT drain the input queue here. A peer reset does not
-                // always mean the response is unwanted: e.g. the server sends
-                // RST_STREAM(NO_ERROR) after an early response while the request
-                // body is still in flight, and the buffered response headers
-                // must stay readable. Buffered DATA frames are re-credited when
-                // the user consumes them, or drained by a later user close().
+                // Keep queued response frames readable even if the reset arrives
+                // before request writing finishes. The reader owns their DATA credit.
                 engine.purgeStream(frame.streamId)
                 closeConn()
         }
@@ -799,6 +1054,7 @@ class ClientStream {
 
     /**************************************** closing  ****************************************/
     func close(code: H2Error) {
+        failInitialHeaders(localAbort: true)
         // close the input queue first: enqueue attempts after this point fail
         // and are re-credited by the enqueue site in onDataRead; frames already
         // enqueued are drained by creditUnconsumedData below
@@ -833,11 +1089,19 @@ class ClientStream {
         }
     }
 
+    func discardBufferedResponseData(): Unit {
+        creditUnconsumedData()
+    }
+
     func closeConn() {
         engineConn?.close()
+        continueMonitor.lock()
+        continueMonitor.notifyAll()
+        continueMonitor.unlock()
         remoteWindowMonitor.lock()
         remoteWindowMonitor.notifyAll()
         remoteWindowMonitor.unlock()
+        engine.wakeWindowWaiters()
     }
 }
 
@@ -936,12 +1200,15 @@ class Http2ClientEngineConn <: StreamingSocket {
 
     /* receive field blocks (from encoder), send frames */
     func writeHeaders(fieldBlock: FieldsList, streamEnd!: Bool = false): Unit {
-        if (quit) {
+        if (quit || stream.isGoawayRejected() || stream.isPeerReset()) {
             return
         }
         checkHeaderListSize(fieldBlock)
         let fieldsFrame = FieldsFrame(streamId, fieldBlock, last: streamEnd)
         if (!outputQueue.send(fieldsFrame, MESSAGE_PRIORITY)) {
+            if (stream.isGoawayRejected() || stream.isPeerReset()) {
+                return
+            }
             throw HttpException("Output queue closed while writing headers.")
         }
     }
@@ -959,11 +1226,14 @@ class Http2ClientEngineConn <: StreamingSocket {
     }
 
     func writeBody(bytes: Array<UInt8>, streamEnd: Bool): Unit {
-        if (quit) {
+        if (quit || stream.isGoawayRejected() || stream.isPeerReset()) {
             return
         }
         let data = DataFrame(streamId, bytes, bytes.size, last: streamEnd)
         if (!outputQueue.send(data, MESSAGE_PRIORITY)) {
+            if (stream.isGoawayRejected() || stream.isPeerReset()) {
+                return
+            }
             throw HttpException("Output queue closed while writing body.")
         }
         if (bytes.size > 0) {
@@ -1123,14 +1393,10 @@ class Http2ClientBodyProvider <: InputStream & WebSocketConn & Resource {
 
     public func close(): Unit {
         if (conn.quit) {
+            conn.stream.discardBufferedResponseData()
             return
         }
-        // route through ClientStream.close instead of only closing the input queue:
-        // the buffered-but-unread DATA frames are drained and the connection-level
-        // flow-control window is re-credited (creditUnconsumedData), and the
-        // RST_STREAM is actually delivered. The previous path left the connection
-        // window permanently exhausted after an unread response, blocking later
-        // requests multiplexed on the same connection (compatibility regression)
+        // ClientStream.close drains unread DATA and sends RST_STREAM.
         conn.stream.close(Cancel)
     }
 

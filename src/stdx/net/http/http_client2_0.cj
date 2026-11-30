@@ -19,8 +19,8 @@ import stdx.log.*
 class HttpClient2 <: HttpClient {
     // store all connections, key is domain or host:port
     let engines = HashMap<ConnectMapKey, HttpClientEngine2>()
-    // store closing connections
-    let closingEngines = HashMap<ConnectMapKey, HttpClientEngine2>(0)
+    // An origin can have several draining connections after successive GOAWAY frames.
+    let closingEngines = HashMap<ConnectMapKey, ArrayList<HttpClientEngine2>>(0)
     let engineLock = Mutex()
     let connector: Connector
     let tlsConfig: TlsConfig
@@ -70,8 +70,10 @@ class HttpClient2 <: HttpClient {
                 engine.close()
             }
             engines.clear()
-            for (engine in closingEngines.values()) {
-                engine.close()
+            for (retired in closingEngines.values()) {
+                for (engine in retired) {
+                    engine.close()
+                }
             }
             closingEngines.clear()
         }
@@ -79,10 +81,10 @@ class HttpClient2 <: HttpClient {
     }
 
     public func request(req: HttpRequest): HttpResponse {
-        return requestImpl(req, retryOnDeadConn: true)
+        return requestImpl(req, retryOnDeadConn: true, retryOnClosing: true)
     }
 
-    private func requestImpl(req: HttpRequest, retryOnDeadConn!: Bool): HttpResponse {
+    private func requestImpl(req: HttpRequest, retryOnDeadConn!: Bool, retryOnClosing!: Bool): HttpResponse {
         // get engine, check engine status(rebuild if stream overflow or exception ocurred)
         if (req.url.scheme != "https") {
             throw HttpException("HTTP/2 requires HTTPS scheme.")
@@ -96,7 +98,8 @@ class HttpClient2 <: HttpClient {
             case true => ConnectMapKey(targetAddrPort, proxyAddrPort, resolveProxyAuth(req, proxy))
         }
         let (httpEngine, engineReused) = selectEngine(connnectKey, isToProxy)
-        return executeRequest(req, httpEngine, engineReused, retryOnDeadConn: retryOnDeadConn)
+        return executeRequest(req, httpEngine, engineReused, retryOnDeadConn: retryOnDeadConn,
+            retryOnClosing: retryOnClosing)
     }
 
     // execute the request on the selected engine. a pooled engine may die
@@ -104,21 +107,35 @@ class HttpClient2 <: HttpClient {
     // connection drifted). align with the H1 pool behavior: when the failure
     // is caused by a dead connection and the method is idempotent, transparently
     // retry once on a freshly created engine instead of failing the caller.
+    // After peer GOAWAY, only requests rejected by that peer may be replayed.
     private func executeRequest(req: HttpRequest, httpEngine: HttpClientEngine2, engineReused: Bool,
-        retryOnDeadConn!: Bool): HttpResponse {
-        try {
-            return httpEngine.request(req)
+        retryOnDeadConn!: Bool, retryOnClosing!: Bool): HttpResponse {
+        let response = try {
+            httpEngine.request(req)
         } catch (e: Exception) {
             if (retryOnDeadConn && engineReused && isIdempotentMethod(req.method)
-                && (httpEngine.quit.load() || httpEngine.conn.isClosed())) {
+                && (httpEngine.quit.load() || httpEngine.conn.isClosed())
+                && !httpEngine.receivedGoaway.load()) {
                 httpLogDebug(logger,
                     "[HttpClient2#request] dead engine detected, reconnect and resend request")
                 // mark the engine dead so the engine selection below rebuilds it
                 httpEngine.shutdown()
-                return requestImpl(req, retryOnDeadConn: false)
+                // The failed send may have consumed the request body; do not replay it.
+                return requestImpl(req, retryOnDeadConn: false, retryOnClosing: false)
             }
             throw e
         }
+
+        if (let Some(v) <- response) {
+            return v
+        }
+        // GOAWAY may reject a stream after body bytes were consumed. checkReq
+        // preserves raw and empty bodies and buffers streamed bodies; lastStreamId
+        // guarantees the peer did not process this stream, so the retry can replay it.
+        if (retryOnClosing) {
+            return requestImpl(req, retryOnDeadConn: retryOnDeadConn, retryOnClosing: false)
+        }
+        throw HttpException("HTTP/2 request could not be completed after connection reselection.")
     }
 
     // select the engine for the target, rebuilding it when it is dead, closing
@@ -135,31 +152,45 @@ class HttpClient2 <: HttpClient {
                     engines.add(connnectKey, engine)
                     return (engine, false)
             }
-            // clean closed connection
-            if (let Some(v) <- closingEngines.get(connnectKey)) {
-                if (v.streams.size == 0) {
-                    v.close()
-                    closingEngines.remove(connnectKey)
-                }
-            }
+            pruneClosingEngines(connnectKey)
             // if engine is closing, start a new engine
-            if (httpEngine.quit.load()) {
+            if (httpEngine.quit.load() || httpEngine.conn.isClosed()) {
+                if (!httpEngine.quit.load()) {
+                    httpEngine.shutdown()
+                }
                 httpLogDebug(logger, "[HttpClient2#request] restart engine to ${connnectKey}")
                 // route the current request to the new engine instead of the
                 // dead one, which would fail with "Connection closed."
                 return (rebuildEngine(connnectKey, isToProxy), false)
             }
-            if (httpEngine.closing || httpEngine.lastStreamId.load() >= httpEngine.maxStreamId) {
+            if (httpEngine.closing.load() || httpEngine.lastStreamId.load() >= httpEngine.maxStreamId.load()) {
                 httpLogDebug(logger, "[HttpClient2#request] restart engine to ${connnectKey}")
-                // keep most 2 connections to one server
-                if (closingEngines.contains(connnectKey)) {
-                    closingEngines[connnectKey].close()
+                let engine = rebuildEngine(connnectKey, isToProxy)
+                match (closingEngines.get(connnectKey)) {
+                    case Some(retired) => retired.add(httpEngine)
+                    case None => closingEngines.add(connnectKey, ArrayList<HttpClientEngine2>([httpEngine]))
                 }
-                closingEngines.add(connnectKey, httpEngine)
-                // the closing engine can not take new streams any more
-                return (rebuildEngine(connnectKey, isToProxy), false)
+                return (engine, false)
             }
             return (httpEngine, true)
+        }
+    }
+
+    private func pruneClosingEngines(key: ConnectMapKey): Unit {
+        if (let Some(retired) <- closingEngines.get(key)) {
+            retired.removeIf({ engine =>
+                if (engine.quit.load()) {
+                    return true
+                }
+                if (!engine.receivedGoaway.load() && engine.hasNoStreams()) {
+                    engine.close()
+                    return true
+                }
+                false
+            })
+            if (retired.isEmpty()) {
+                closingEngines.remove(key)
+            }
         }
     }
 
@@ -280,13 +311,14 @@ class HttpClient2 <: HttpClient {
 class HttpClientEngine2 {
     let conn: BufferedConn
     let quit: AtomicBool = AtomicBool(false)
-    var closing: Bool = false
+    let closing: AtomicBool = AtomicBool(false)
+    let receivedGoaway: AtomicBool = AtomicBool(false)
     // whether this engine's connection goes through a CONNECT tunnel;
     // tunnel requests are sent to the origin server, so proxy credentials
     // must never be serialized onto these streams
     let isToProxy: Bool
     // max stream id can be create in this connection, can be changed by goaway
-    var maxStreamId: UInt32 = MAX_STREAM_ID
+    let maxStreamId: AtomicUInt32 = AtomicUInt32(MAX_STREAM_ID)
 
     var localWindow: AtomicUInt32 = AtomicUInt32(DEFAULT_WINDOW_SIZE)
     var remoteWindow: AtomicUInt32 = AtomicUInt32(DEFAULT_WINDOW_SIZE)
@@ -414,6 +446,12 @@ class HttpClientEngine2 {
             let frame = takeFrame(cacheMap, lastSendId + 2) ?? continue
             httpLogTrace(logger, "[HttpClientEngine2#sendRequestFrames] send frame ${frame}")
             try {
+                if (frame is UnblockFrame && receivedGoaway.load()) {
+                    if (hasNoStreams()) {
+                        shutdown()
+                    }
+                    continue
+                }
                 // global frames
                 if (frame.streamId == 0) {
                     preProcessGlobalFrame(frame)
@@ -481,14 +519,58 @@ class HttpClientEngine2 {
                     list.add(frame)
                     return false
                 }
-                stream.preProcess(frame)
-                fieldsWriter.streamId = frame.streamId
-                fieldsWriter.streamEnd = frame.streamEnd
-                frame.writeTo(fieldsWriter, encoder)
+                if (stream.status == Idle) {
+                    let (initialHeadersState, discardStream) = synchronized(streamsLock) {
+                        if (quit.load()) {
+                            stream.failInitialHeaders(localAbort: false)
+                            (InitialHeadersFailed, false)
+                        } else if (closing.load()) {
+                            // An idle stream has not reached the peer, regardless of lastStreamId.
+                            stream.rejectInitialHeadersOnGoaway()
+                        } else {
+                            (stream.claimInitialHeaders(), false)
+                        }
+                    }
+                    if (discardStream) {
+                        stream.discardRequestStream()
+                        return true
+                    }
+                    match (initialHeadersState) {
+                        case InitialHeadersRejected | InitialHeadersFailed |
+                            InitialHeadersLocallyAborted | InitialHeadersRejectedAfterClaim =>
+                            stream.discardRequestStream()
+                            return true
+                        case InitialHeadersWriting => ()
+                        case _ =>
+                            throw HttpConnectionException(ProtocolError, "Unexpected initial HEADERS state.")
+                    }
+                    if (!stream.preProcess(frame)) {
+                        return true
+                    }
+                    fieldsWriter.streamId = frame.streamId
+                    fieldsWriter.streamEnd = frame.streamEnd
+                    frame.writeTo(fieldsWriter, encoder)
+                    match (stream.completeInitialHeaders()) {
+                        case InitialHeadersSent | InitialHeadersPeerReset => ()
+                        case InitialHeadersLocallyAborted where !quit.load() =>
+                            // Keep the stream registered until the writer processes its reset.
+                            ()
+                        case _ => stream.discardRequestStream()
+                    }
+                } else {
+                    if (!stream.preProcess(frame)) {
+                        return true
+                    }
+                    fieldsWriter.streamId = frame.streamId
+                    fieldsWriter.streamEnd = frame.streamEnd
+                    frame.writeTo(fieldsWriter, encoder)
+                }
             case frame: WindowUpdateFrame => frame.writeTo(conn.bufferedWriter)
             case frame: RstStreamFrame =>
                 let isIdle = stream.status == Idle
-                stream.preProcess(frame)
+                if (!stream.preProcess(frame)) {
+                    return true
+                }
                 if (!isIdle) {
                     frame.writeTo(conn.bufferedWriter)
                 }
@@ -500,9 +582,14 @@ class HttpClientEngine2 {
                     return false
                 }
                 // flow control
-                waitWindow(frame.payloadLen)
+                waitWindow(stream, frame.payloadLen)
+                if (quit.load() || stream.shouldStopRequestBody()) {
+                    return true
+                }
                 try {
-                    stream.preProcess(frame)
+                    if (!stream.preProcess(frame)) {
+                        return true
+                    }
                 } catch (e: HttpConnectionException) {
                     return false
                 }
@@ -513,15 +600,23 @@ class HttpClientEngine2 {
         return true
     }
 
-    private func waitWindow(size: UInt32): Unit {
-        while (size > remoteWindow.load() && !quit.load()) {
+    private func waitWindow(stream: ClientStream, size: UInt32): Unit {
+        while (size > remoteWindow.load() && !quit.load() && !stream.shouldStopRequestBody()) {
             remoteWindowMonitor.lock()
-            httpLogDebug(logger,
-                "[HttpClientEngine2#waitWindow] connection wait for window update, current window:${remoteWindow.load()}, toWrite payloadLen:${size}"
-            )
-            remoteWindowMonitor.wait(timeout: Duration.millisecond * 10)
+            if (size > remoteWindow.load() && !quit.load() && !stream.shouldStopRequestBody()) {
+                httpLogDebug(logger,
+                    "[HttpClientEngine2#waitWindow] connection wait for window update, current window:${remoteWindow.load()}, toWrite payloadLen:${size}"
+                )
+                remoteWindowMonitor.wait(timeout: Duration.millisecond * 10)
+            }
             remoteWindowMonitor.unlock()
         }
+    }
+
+    func wakeWindowWaiters(): Unit {
+        remoteWindowMonitor.lock()
+        remoteWindowMonitor.notifyAll()
+        remoteWindowMonitor.unlock()
     }
 
     private func receiveResponse(): Unit {
@@ -707,12 +802,13 @@ class HttpClientEngine2 {
     }
 
     /*
-     * this is a sync API, async one can be easily implemented based on this one
+     * @returns None if the connection stopped admitting requests before stream creation, or if
+     *          GOAWAY excluded this stream, even if request bytes were already written.
      *
      * @throws HttpException if the request is invalid (e.g. forbidden trailer
      *          fields, TRACE/CONNECT carrying trailers, stream limits reached)
      */
-    func request(req: HttpRequest): HttpResponse {
+    func request(req: HttpRequest): ?HttpResponse {
         if (req.method == "CONNECT" && remoteSettings[SettingsEnableConnectProtocol.code] == 0) {
             throw HttpException("Target HTTP/2 server doesn't allow CONNECT method.")
         }
@@ -732,16 +828,27 @@ class HttpClientEngine2 {
             }
         }
 
-        let stream: ClientStream = send(req)
+        let stream: ClientStream = match (send(req)) {
+            case Some(v) => v
+            case None => return None
+        }
         // block in receive
         httpLogDebug(logger,
             "[HttpClientEngine2#request] write request on ${stream.streamId} finished, wait for receiving response")
-        return receive(stream)
+        try {
+            return Some(receive(stream))
+        } catch (e: Exception) {
+            if (stream.isGoawayRejected()) {
+                return None
+            }
+            throw e
+        }
     }
 
-    private func send(request: HttpRequest): ClientStream {
+
+    private func send(request: HttpRequest): ?ClientStream {
         if (conn.isClosed()) {
-            throw HttpException("Connection closed.") // client should start a new connection
+            return None
         }
         // throw to user thread, doesn't affect existing thread
         if (activeClientStreamNum.fetchAdd(1) > remoteSettings[SettingsMaxConcurrentStreams.code]) {
@@ -752,25 +859,67 @@ class HttpClientEngine2 {
             )
         }
 
-        let streamId: UInt32
-        if (lastStreamId.compareAndSwap(0, 1)) {
-            streamId = lastStreamId.load()
-        } else {
-            streamId = lastStreamId.fetchAdd(2) + 2
-        }
-        let stream = ClientStream(streamId, this)
-        httpLogDebug(logger, "[HttpClientEngine2#send] start new stream,id:${streamId}")
+        var createdStream: ?ClientStream = None
+        // Serialize initial HEADERS enqueue with the GOAWAY closing transition.
         synchronized(streamsLock) {
-            streams.add(streamId, stream)
+            if (!closing.load() && !quit.load() && !conn.isClosed()) {
+                let streamId: UInt32
+                if (lastStreamId.compareAndSwap(0, 1)) {
+                    streamId = lastStreamId.load()
+                } else {
+                    streamId = lastStreamId.fetchAdd(2) + 2
+                }
+                let stream = ClientStream(streamId, this)
+                streams.add(streamId, stream)
+                createdStream = Some(stream)
+                if (activeClientStreamNum.load() == 1 && streamId != 1) {
+                    sendPing()
+                }
+                stream.sendHeaders(request)
+            }
         }
-        // this request is not the first request on the connection and
-        // there is only current stream, send a ping first to check connection
-        if (activeClientStreamNum.load() == 1 && streamId != 1) {
-            sendPing()
+        let stream = match (createdStream) {
+            case Some(v) => v
+            case None =>
+                activeClientStreamNum.fetchSub(1)
+                return None
         }
-        stream.send(request)
-        return stream
+        if (!stream.waitForInitialHeaders()) {
+            return None
+        }
+
+        if (!stream.sendBody()) {
+            return None
+        }
+        return Some(stream)
     }
+
+    func beginRequestBody(stream: ClientStream): ClientRequestBodyAction {
+        let (action, streamNeedsDiscard) = synchronized(streamsLock) {
+            if (closing.load() && stream.streamId > maxStreamId.load()) {
+                let (state, discardStream) = stream.rejectInitialHeadersOnGoaway()
+                let action = match (state) {
+                    case InitialHeadersRejected | InitialHeadersRejectedAfterClaim => ClientRequestBodyRetry
+                    case _ => ClientRequestBodyFail
+                }
+                (action, discardStream)
+            } else if (quit.load()) {
+                match (stream.markRequestBodyStarted()) {
+                    case ClientRequestBodySkip => (ClientRequestBodySkip, false)
+                    case _ =>
+                        stream.failInitialHeaders(localAbort: false)
+                        (ClientRequestBodyFail, false)
+                }
+            } else {
+                (stream.markRequestBodyStarted(), false)
+            }
+        }
+        if (streamNeedsDiscard) {
+            stream.discardRequestStream()
+        }
+        return action
+    }
+
 
     private func receive(stream: ClientStream): HttpResponse {
         let response: HttpResponse
@@ -815,7 +964,9 @@ class HttpClientEngine2 {
     }
 
     func close(): Unit {
-        close(msg: "Connection terminated by client.")
+        if (!quit.load()) {
+            close(msg: "Connection terminated by client.")
+        }
     }
 
     private func close(code!: H2Error = NoError, msg!: ?String = None, graceful!: Bool = true) {
@@ -832,8 +983,10 @@ class HttpClientEngine2 {
     // package internal: HttpClient2 marks a pooled engine dead before
     // rebuilding a new one when transparently retrying a request
     func shutdown(): Unit {
+        if (!quit.compareAndSwap(false, true)) {
+            return
+        }
         httpLogTrace(logger, "[HttpClientEngine2#shutdown] Shutdown.")
-        quit.store(true)
         // close queue in case queue block at receive
         settingsWaitingQueue.close()
         pingWaitingqueue.close()
@@ -843,7 +996,10 @@ class HttpClientEngine2 {
         // wait for it when the stream is already dead.
         synchronized(streamsLock) {
             for ((_, stream) in streams) {
+                stream.failInitialHeaders(localAbort: false)
                 if (stream.status == Closed) {
+                    stream.writeTimer.cancel()
+                    stream.readTimer.cancel()
                     continue
                 }
                 stream.status = Closed
@@ -866,14 +1022,12 @@ class HttpClientEngine2 {
      * purged stream may occupy to much memory
      */
     func purgeStream(id: UInt32): Unit {
-        if (streamPurged(id)) {
-            return
-        }
         if (logger.enabled(LogLevel.DEBUG)) {
             httpLogDebug(logger, "[HttpClientEngine2#purgeStream] purge stream ${id}.")
         }
-        let stream = synchronized(streamsLock) {
-            streams.remove(id)
+        let (stream, drained) = synchronized(streamsLock) {
+            let removed = streams.remove(id)
+            (removed, removed.isSome() && receivedGoaway.load() && streams.size == 0)
         }
         if (let Some(_) <- stream) {
             if (isPushStream(id)) {
@@ -882,16 +1036,15 @@ class HttpClientEngine2 {
                 activeClientStreamNum.fetchSub(1)
             }
         }
+        if (drained) {
+            // The writer finishes any final DATA or RST_STREAM before closing.
+            outputQueue.send(UnblockFrame(), CONTROL_PRIORITY)
+        }
     }
 
-    func streamPurged(id: UInt32): Bool {
-        if (streams.contains(id)) {
-            return false
-        }
-        if (isPushStream(id)) {
-            return id <= lastPPStreamId.load()
-        } else {
-            return id <= lastStreamId.load()
+    func hasNoStreams(): Bool {
+        synchronized(streamsLock) {
+            streams.size == 0
         }
     }
 
@@ -938,7 +1091,9 @@ class HttpClientEngine2 {
         if (logger.enabled(LogLevel.TRACE)) {
             httpLogTrace(logger, "[HttpClientEngine2#sendGoaway] prepare to send goaway frame, lastStreamId=${lastStreamId}, errCode=${errCode.code}.")
         }
-        closing = true
+        synchronized(streamsLock) {
+            closing.store(true)
+        }
         let goaway: GoawayFrame
         match (debugMsg) {
             case Some(v) => goaway = GoawayFrame(lastStreamId, errCode.code, data: v.toArray())
@@ -948,24 +1103,46 @@ class HttpClientEngine2 {
     }
 
     private func onGoawayRead(frame: GoawayFrame): Unit {
+        let affectedStreams = ArrayList<ClientStream>()
+        let streamsToDiscard = ArrayList<ClientStream>()
+        let shouldShutdown = synchronized(streamsLock) {
+            let lastAcceptedStreamId = min(maxStreamId.load(), frame.lastStreamId)
+            maxStreamId.store(lastAcceptedStreamId)
+            receivedGoaway.store(true)
+            closing.store(true)
+            for ((streamId, stream) in streams) {
+                if (!isPushStream(streamId) && streamId > lastAcceptedStreamId) {
+                    let (state, shouldDiscardStream) = stream.rejectInitialHeadersOnGoaway()
+                    match (state) {
+                        case InitialHeadersRejected | InitialHeadersRejectedAfterClaim =>
+                            affectedStreams.add(stream)
+                            if (shouldDiscardStream) {
+                                streamsToDiscard.add(stream)
+                            }
+                        case _ => ()
+                    }
+                }
+            }
+            streams.size == 0
+        }
         let code = frame.errorCode
-        httpLogDebug(logger,
-            "[HttpClientEngine2#onGoawayRead] HTTP/2 client received goaway, error code:${code}, debug msg:${sanitizeForLog(frame.debugData)}"
-        )
-        // if error code is NO_ERROR or there is no active stream, close the connection
-        if (streams.size == 0 || code != NoError.code) {
+        let level = if (code == NoError.code) { LogLevel.DEBUG } else { LogLevel.WARN }
+        if (logger.enabled(level)) {
+            httpLog(logger, level,
+                "[HttpClientEngine2#onGoawayRead] HTTP/2 client received goaway, error code:${code}, debug msg:${sanitizeForLog(frame.debugData)}",
+                [])
+        }
+        for (stream in affectedStreams) {
+            stream.writeTimer.cancel()
+        }
+        for (stream in streamsToDiscard) {
+            stream.discardRequestStream()
+        }
+        if (shouldShutdown) {
             shutdown()
-            return
-        }
-        maxStreamId = frame.lastStreamId
-        // need wait for active streams
-        if (maxStreamId > lastStreamId.load()) {
-            return
-        }
-        if (maxStreamId <= lastStreamId.load()) {
-            closing = true
         }
     }
+
 
     /*
      * provides a way for a client to easily test a connection.
