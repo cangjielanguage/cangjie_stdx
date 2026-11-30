@@ -654,7 +654,7 @@ Return Value:
 public func httpsProxy(addr: String): ClientBuilder
 ```
 
-Function: Set the client's HTTPS proxy, which applies only to requests whose target URL uses the `https` scheme (including HTTP/2 over TLS); when [httpProxy](#func-httpproxystring) is not configured, `http` targets connect directly and do not fall back to this proxy. By default, it uses the value of the system environment variable `https_proxy`.
+Function: Set the client's HTTPS proxy, which applies only to requests whose target URL uses the `https` scheme (including HTTP/2 over TLS); when [httpProxy](#func-httpproxystring) is not configured, `http` targets connect directly and do not fall back to this proxy. By default, it uses the value of the system environment variable `https_proxy`. When accessing an HTTPS target through this proxy, if the proxy replies to the CONNECT tunnel request with a non-2xx status code, the thrown HttpException carries the proxy's status code, reason phrase, and the Proxy-Authenticate header (if present).
 
 Parameters:
 

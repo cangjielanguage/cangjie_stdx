@@ -695,6 +695,13 @@ class HttpEngine1 {
         return conn
     }
 
+    /**
+     * Establish the CONNECT tunnel to the https proxy for the request.
+     *
+     * @throws HttpException, if the proxy replies to the CONNECT request with a non-2xx status;
+     * the exception message carries the proxy status code, reason phrase and the
+     * Proxy-Authenticate challenge (if present), e.g. "proxy CONNECT failed: 502 Bad Gateway".
+     */
     func getTunnelConnector(request: HttpRequest): StreamingSocket {
         let headers = HttpHeaders()
         let host = request.headers.getFirst("Host") ?? (request.url.hostName + ":" + request.url.port.ifEmpty("443"))
@@ -708,6 +715,9 @@ class HttpEngine1 {
         }
         let req = HttpRequestBuilder().connect().url(client.httpsProxy).version(HTTP1_1).setHeaders(headers).build()
         let (resp, conn) = httpClient1.connect(req)
+        if (conn.isNone()) {
+            throw HttpException(proxyConnectErrorMessage(resp, logger))
+        }
         return conn.getOrThrow()
     }
 
