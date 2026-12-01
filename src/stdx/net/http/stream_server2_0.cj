@@ -1243,6 +1243,14 @@ class WebSocketConn2 <: WebSocketConn {
         streamingSocket.write(byteArray)
     }
 
+    /*
+     * HTTP/2 stream teardown is driven by the HTTP/2 layer itself (GoAway
+     * and stream reset), there is no TCP receive buffer to drain here.
+     */
+    public func drainForClose(): Unit {
+        ()
+    }
+
     public func close(): Unit {
         engine.close()
     }

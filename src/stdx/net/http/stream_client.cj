@@ -1134,6 +1134,14 @@ class Http2ClientBodyProvider <: InputStream & WebSocketConn & Resource {
         conn.stream.close(Cancel)
     }
 
+    /*
+     * HTTP/2 stream teardown is driven by the HTTP/2 layer itself (stream
+     * reset), there is no TCP receive buffer to drain here.
+     */
+    public func drainForClose(): Unit {
+        ()
+    }
+
     public func isClosed(): Bool {
         conn.quit
     }
