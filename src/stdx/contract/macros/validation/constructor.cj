@@ -17,7 +17,7 @@ import std.collection.{ArrayList, isEmpty}
  *
  * Checks that parameters avoid the reserved `_contract_` and `_abs_` prefixes, that clause
  * names are unique within their clause kind, and that contract `variable` names are not
- * shadowed by parameters or by local declarations in the constructor body.
+ * shadowed by parameters.
  *
  * @param contract The parsed constructor contract to validate.
  * @param owner The primary constructor declaration carrying the contract.
@@ -34,7 +34,7 @@ public func validateConstructorContract(contract: FunctionContract, owner: Prima
     validateReservedName("init", Tokens())
 
     collectContractNames(contract.clauses, diagnostics)
-    validateVariableNames(contract.clauses, parameters, blockTokensOrEmpty({=> owner.block}), diagnostics)
+    validateVariableNames(contract.clauses, parameters, diagnostics)
     for (diagnostic in diagnostics) {
         diagnostic.show()
     }

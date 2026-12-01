@@ -14,8 +14,9 @@ import stdx.contract.macros.tokens.inDestructuringGroup
 import stdx.contract.macros.tokens.precededByColon
 import stdx.contract.macros.tokens.precededByDot
 import stdx.contract.macros.tokens.rewriteStringInterpolation
+import stdx.contract.macros.validation.{declaredLocalNameSpans, ghostGateRanges, isShadowedAt}
 import std.ast.{Block, Decl, DiagReportLevel, FuncDecl, ParseASTException, ToTokens, Token, TokenKind, Tokens, diagReport, parseDecl}
-import std.collection.{HashSet, contains, isEmpty}
+import std.collection.{ArrayList, HashSet, contains, isEmpty}
 
 /// Names of the function-level auxiliary variables declared by a callable contract.
 ///
@@ -74,24 +75,71 @@ func auxiliaryStorage(name: String): String {
 /// Rewrite reads and updates of auxiliary variables in `@ghost` statements.
 /// The same rewrite is safe on plain expression token streams, where no update occurs.
 func rewriteAux(tokens: Tokens, names: HashSet<String>): Tokens {
+    rewriteAuxWithShadow(tokens, names, HashSet<String>())
+}
+
+/// Lexical shadowing context of one token stream: the locals declared inside it plus the
+/// names already shadowed by an enclosing stream.
+class AuxShadowScope {
+    let spans: ArrayList<(Int64, Int64, String)>
+    let inherited: HashSet<String>
+
+    init(spans: ArrayList<(Int64, Int64, String)>, inherited: HashSet<String>) {
+        this.spans = spans
+        this.inherited = inherited
+    }
+
+    /// Names shadowed by a local binding in scope at `index`, including names inherited
+    /// from an enclosing token stream. A binding only covers its lexical extent, so a
+    /// local declared in an inner block stops shadowing once that block closes.
+    func shadowedAt(index: Int64): HashSet<String> {
+        let shadowed = HashSet<String>()
+        for (name in inherited) {
+            shadowed.add(name)
+        }
+        for (span in spans) {
+            if (span[0] <= index && index < span[1]) {
+                shadowed.add(span[2])
+            }
+        }
+        shadowed
+    }
+}
+
+/// Rewrite auxiliary references while honouring locals that shadow them.
+///
+/// `inherited` carries names already shadowed by declarations outside `tokens` (an
+/// assignment right-hand side or a string-interpolation segment is rewritten as its own
+/// token stream); declarations inside `tokens` are collected from the stream itself.
+func rewriteAuxWithShadow(tokens: Tokens, names: HashSet<String>,
+    inherited: HashSet<String>): Tokens {
     if (names.isEmpty()) {
         return tokens
     }
+    rewriteAuxTokens(tokens, names,
+        AuxShadowScope(declaredLocalNameSpans(tokens, 0, tokens.size), inherited))
+}
+
+/// Walk a prepared token stream and rewrite its auxiliary references.
+private func rewriteAuxTokens(tokens: Tokens, names: HashSet<String>, scope: AuxShadowScope): Tokens {
     let output = Tokens()
     var index = 0
     while (index < tokens.size) {
-        index = rewriteAuxAt(tokens, index, names, output)
+        index = rewriteAuxAt(tokens, index, names, scope, output)
     }
     output
 }
 
 /// Rewrite the token at `index` into `output` and return the next index to scan.
-func rewriteAuxAt(tokens: Tokens, index: Int64, names: HashSet<String>, output: Tokens): Int64 {
+func rewriteAuxAt(tokens: Tokens, index: Int64, names: HashSet<String>,
+    scope: AuxShadowScope, output: Tokens): Int64 {
     let token = tokens[index]
     // String interpolation is invisible at token level: rewrite the identifiers
     // inside every `${...}` segment with the same rules as the surrounding stream.
     if (token.kind == STRING_LITERAL) {
-        output.append(rewriteStringInterpolation(token, {inner => rewriteAux(inner, names)}))
+        let shadowedHere = scope.shadowedAt(index)
+        output.append(rewriteStringInterpolation(token,
+            {inner => rewriteAuxWithShadow(inner, names, shadowedHere)}))
         return index + 1
     }
     // A destructuring pattern (`let (a, b) = ...`) or a multiple-assignment target
@@ -101,16 +149,28 @@ func rewriteAuxAt(tokens: Tokens, index: Int64, names: HashSet<String>, output: 
         output.append(token)
         return index + 1
     }
+    let shadowed = scope.inherited.contains(token.value) ||
+        isShadowedAt(scope.spans, index, token.value)
     // Prefix increment/decrement: `++x` / `--x`.
-    if ((token.kind == INCR || token.kind == DECR) && isPrefixAuxUpdate(tokens, index, names)) { // cjlint-ignore !G.EXP.03 right operand is a pure predicate; short-circuit keeps per-token work minimal
+    if ((token.kind == INCR || token.kind == DECR) && isPrefixAuxUpdate(tokens, index, names) && // cjlint-ignore !G.EXP.03 right operand is a pure predicate; short-circuit keeps per-token work minimal
+        !isShadowedAt(scope.spans, index + 1, tokens[index + 1].value) &&
+        !scope.inherited.contains(tokens[index + 1].value)) {
         if (!isStatementPosition(tokens, index)) {
             reportUpdateInValuePosition(token, tokens[index + 1].value, true)
         }
         emitAuxUpdate(output, tokens[index + 1].value, token.kind == INCR, names)
         return index + 2
     }
-    if (isAuxIdentifier(token, names) && isAuxReadPosition(tokens, index, names)) { // cjlint-ignore !G.EXP.03 right operand is a pure predicate; short-circuit keeps per-token work minimal
-        return rewriteAuxReference(tokens, index, names, output)
+    if (shadowed) {
+        output.append(token)
+        return index + 1
+    }
+    if (!isAuxIdentifier(token, names)) {
+        output.append(token)
+        return index + 1
+    }
+    if (isAuxReadPosition(tokens, index, names)) {
+        return rewriteAuxReference(tokens, index, names, scope, output)
     }
     output.append(token)
     index + 1
@@ -151,20 +211,23 @@ func isAuxReadPosition(tokens: Tokens, index: Int64, names: HashSet<String>): Bo
 
 /// Rewrite one auxiliary variable reference (assignment, compound update, increment or
 /// plain read) and return the next index to scan.
-func rewriteAuxReference(tokens: Tokens, index: Int64, names: HashSet<String>, output: Tokens): Int64 {
+func rewriteAuxReference(tokens: Tokens, index: Int64, names: HashSet<String>,
+    scope: AuxShadowScope, output: Tokens): Int64 {
     let token = tokens[index]
     let next = if (index + 1 < tokens.size) { tokens[index + 1].kind } else { ILLEGAL }
     if (next == ASSIGN) {
         let (rhs, after) = statementExpression(tokens, index + 2)
-        output.append(quote($(auxStorageRef(token.value, names)) = Some($(rewriteAux(rhs, names)))))
+        let shadowed = scope.shadowedAt(index)
+        output.append(quote($(auxStorageRef(token.value, names)) = Some($(rewriteAuxWithShadow(rhs, names, shadowed)))))
         return after
     }
     if (isCompoundAssign(next)) {
         let (rhs, after) = statementExpression(tokens, index + 2)
         let read = auxRead(token.value, names)
         let op = Token(compoundOperator(next))
+        let shadowed = scope.shadowedAt(index)
         output.append(
-            quote($(auxStorageRef(token.value, names)) = Some($(read) $(op) ($(rewriteAux(rhs, names))))))
+            quote($(auxStorageRef(token.value, names)) = Some($(read) $(op) ($(rewriteAuxWithShadow(rhs, names, shadowed))))))
         return after
     }
     if (next == INCR || next == DECR) {
@@ -187,7 +250,10 @@ func rewriteAuxiliaryMacros(block: Block, names: HashSet<String>): Block {
         return block
     }
     let tokens = block.toTokens()
-    let rewritten = rewriteAux(tokens, names)
+    // Auxiliary variables only exist in contract code. Rewrite only the gated blocks
+    // emitted by `@ghost` / `@contractAssert` / `@loopInvariant`; business code keeps its
+    // spelling, so a same-named global or local is neither hijacked nor rejected.
+    let rewritten = rewriteAuxInRanges(tokens, ghostGateRanges(tokens), names)
     if (rewritten.toString() == tokens.toString()) {
         return block
     }
@@ -211,6 +277,24 @@ func rewriteAuxiliaryMacros(block: Block, names: HashSet<String>): Block {
                 "simplify the body or report this case")
             block
     }
+}
+
+/// Rewrite auxiliary references only inside the given token ranges (`[open, close]`,
+/// inclusive). Everything outside the ranges is copied verbatim.
+func rewriteAuxInRanges(tokens: Tokens, ranges: ArrayList<(Int64, Int64)>,
+    names: HashSet<String>): Tokens {
+    let output = Tokens()
+    var cursor: Int64 = 0
+    for ((open, close) in ranges) {
+        if (cursor > open) {
+            continue
+        }
+        output.append(tokens[cursor..open])
+        output.append(rewriteAux(tokens[open..close + 1], names))
+        cursor = close + 1
+    }
+    output.append(tokens[cursor..])
+    output
 }
 
 func isAuxIdentifier(token: Token, names: HashSet<String>): Bool {
