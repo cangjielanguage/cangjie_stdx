@@ -32,6 +32,9 @@ main() {
                     tlsSocket.handshake()
 
                     // 握手成功后保存会话，下次连接可复用
+                    // 注意：在 TLS 1.3 中，会话票据在握手完成后经套接字读操作才被处理，
+                    // 此处查询可能为 None；若需捕获会话用于恢复，应在完成读操作
+                    // （如读到服务端响应）后再查询（参见 [TlsClientSession](./../tls_package_api/tls_package_classes.md#class-tlsclientsession) 的说明）。
                     sessionCache = match (tlsSocket.handshakeResult) {
                         case Some(result) => result.session as TlsClientSession
                         case None => None
