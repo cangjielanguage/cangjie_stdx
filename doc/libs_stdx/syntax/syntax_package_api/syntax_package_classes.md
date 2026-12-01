@@ -1158,7 +1158,7 @@ public func walk(startPoint: SyntaxTreeNode, detach!: Bool = false): SyntaxTreeN
 
 > **说明：**
 >
-> - 若 `detach` 为 `true`，遍历后产生一颗独立的新树，新树的父节点为空；若 `detach` 为 `false`，会向上刷新父节点中的内容。
+> - 若 `detach` 为 `true`，遍历后产生一棵独立的新树，新树的父节点为空；若 `detach` 为 `false`，会向上刷新父节点中的内容。
 
 参数：
 
