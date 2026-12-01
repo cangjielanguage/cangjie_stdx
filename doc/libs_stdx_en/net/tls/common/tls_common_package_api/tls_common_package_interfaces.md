@@ -168,6 +168,8 @@ prop session: ?TlsSession
 
 Function: Get the TLS session. Clients can capture the current session after a successful handshake for subsequent reuse.
 
+NOTE: In TLS 1.3, the session ticket (NewSessionTicket) is sent by the server only after the handshake completes (see RFC 8446, section 4.6.1), and the underlying implementation processes it during a read on the socket. Therefore, querying this property immediately after `handshake()` returns may still yield `None`, which does not mean that the handshake failed, nor that the server will not issue a session. This property is a live view: query it after a read has been performed on the socket (do not insert an extra blocking read just to wait for the ticket, which may block applications that write first until the peer sends data, causing deadlock or read timeout); the result may still be `None` after a read (for example, when the server has not yet issued or does not issue a session ticket). Keep the returned session instance for resumption of subsequent connections.
+
 Type: ?[TlsSession](#interface-tlssession)
 
 ### prop version

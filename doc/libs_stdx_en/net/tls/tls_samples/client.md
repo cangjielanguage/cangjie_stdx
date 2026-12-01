@@ -24,7 +24,12 @@ main() {
             try (tls = TlsSocket.client(socket, clientConfig: config, session: lastSession)) {
                 try {
                     tls.handshake()
-                    // If successful, remember session for next reconnection
+                    // If successful, remember session for next reconnection.
+                    // Note: in TLS 1.3 the session ticket is processed during a read on the
+                    // socket, so querying here (before any read) may yield None; to capture
+                    // the session for resumption, query it after a read has been performed
+                    // (e.g. after reading the server response), see the notes on
+                    // [TlsClientSession](./../tls_package_api/tls_package_classes.md#class-tlsclientsession).
                     lastSession = match (tls.handshakeResult) {
                         case Some(r) => r.session as TlsClientSession
                         case None => None

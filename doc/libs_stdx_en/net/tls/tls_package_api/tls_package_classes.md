@@ -223,6 +223,8 @@ Function: This struct represents an established client session. Users cannot cre
 
 When a client TLS handshake succeeds, a session is generated. If the connection is lost for some reason, the client can reuse this session through the session ID, omitting the handshake process.
 
+NOTE: In TLS 1.3, the session ticket arrives only after the handshake completes (see RFC 8446, section 4.6.1), so querying the session property of the handshake result ([TlsHandshakeResult.session](../common/tls_common_package_api/tls_common_package_interfaces.md#prop-session)) immediately after the handshake may still yield `None`. This property is a live view: query it after a read has been performed on the socket (do not insert an extra blocking read just to wait for the ticket, which may block applications that write first until the peer sends data, causing deadlock or read timeout); the result may still be `None` after a read if the server has not issued a ticket. The property returns a `?TlsSession`, so cast the value to [TlsClientSession](#class-tlsclientsession) before passing it to [TlsSocket.client](tls_package_classes.md#static-func-clientstreamingsocket-tlsclientsession-tlsclientconfig) to resume a subsequent connection; after a successful resumption the server usually issues a new ticket but may choose not to, so capture the session again after a read on the new connection to keep resumption working.
+
 Parent Types:
 
 - [TlsSession](../common/tls_common_package_api/tls_common_package_interfaces.md#interface-tlssession)
@@ -495,7 +497,7 @@ Function: Creates a client TLS socket for the specified address based on the pro
 Parameters:
 
 - socket: StreamingSocket - The client TCP socket connected to the server.
-- session!: ?[TlsClientSession](tls_package_classes.md#class-tlsclientsession) - TLS session ID. If an available TLS session exists, it can be used to resume the historical TLS session, saving TLS connection establishment time, although the negotiation may still fail. Defaults to `None`.
+- session!: ?[TlsClientSession](tls_package_classes.md#class-tlsclientsession) - TLS session ID. If an available TLS session exists, it can be used to resume the historical TLS session, saving TLS connection establishment time, although the negotiation may still fail. Defaults to `None`. The session instance is obtained from the session property of the handshake result of a previous connection ([TlsHandshakeResult.session](../common/tls_common_package_api/tls_common_package_interfaces.md#prop-session), i.e. the property carried by the `handshake()` return value; its type is `?TlsSession` and it must be cast to `?TlsClientSession` before being passed to this parameter). In TLS 1.3 the session ticket arrives only after the handshake: query that property after a read has been performed on the socket instead of inserting an extra blocking read; if the result is still `None` after a read, the server has not yet issued (or does not issue) a session ticket (see [TlsClientSession](tls_package_classes.md#class-tlsclientsession)).
 - clientConfig!: [TlsClientConfig](tls_package_structs.md#struct-tlsclientconfig) - Client configuration. Defaults to [TlsClientConfig](tls_package_structs.md#struct-tlsclientconfig)().
 
 Return Value:

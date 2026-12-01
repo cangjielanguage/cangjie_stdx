@@ -782,6 +782,8 @@ public class TlsClientSession <: TlsSession & Equatable<TlsClientSession> & ToSt
 
 当客户端 TLS 握手成功后，将会生成一个会话，当连接因一些原因丢失后，客户端可以通过这个会话 id 复用此次会话，省略握手流程。
 
+注意：在 TLS 1.3 中，会话票据在握手完成后才到达（参见 RFC 8446 第 4.6.1 节），握手刚结束时查询握手结果的 `session` 属性（[TlsHandshakeResult.session](../common/tls_common_package_api/tls_common_package_interfaces.md#prop-session)）可能仍为 `None`。该属性为动态视图，请在套接字完成读操作后再查询（勿为等待票据专门插入阻塞式读操作，对"先发送数据"的应用可能造成双方互等或读超时）；读后查询结果仍可能为 `None`（服务端尚未下发或不下发票据时）。该属性返回 `?TlsSession`，需转型为 [TlsClientSession](#class-tlsclientsession) 后传入 [TlsSocket.client](tls_package_classes.md#static-func-clientstreamingsocket-tlsclientsession-tlsclientconfig) 以恢复后续连接；恢复成功后服务端通常会签发新票据（也可能不签发），如需持续恢复应在新连接读操作后再次捕获。
+
 父类型：
 
 - [TlsSession](../common/tls_common_package_api/tls_common_package_interfaces.md#interface-tlssession)
@@ -1392,7 +1394,7 @@ public static func client(
 参数：
 
 - socket: StreamingSocket - 已连接到服务端的客户端 TCP 套接字。
-- session!: ?[TlsClientSession](tls_package_classes.md#class-tlsclientsession) - TLS 会话 id，若存在可用的 TLS 会话， 则可通过该 id 恢复历史 TLS 会话，省去 TLS 建立连接时间，但使用该会话依然可能协商失败。默认为 `None`。
+- session!: ?[TlsClientSession](tls_package_classes.md#class-tlsclientsession) - TLS 会话 id，若存在可用的 TLS 会话， 则可通过该 id 恢复历史 TLS 会话，省去 TLS 建立连接时间，但使用该会话依然可能协商失败。默认为 `None`。会话实例来自上一个连接握手结果的 `session` 属性（[TlsHandshakeResult.session](../common/tls_common_package_api/tls_common_package_interfaces.md#prop-session)，即 `handshake()` 返回值携带的属性；其类型为 `?TlsSession`，传入本参数前需转型为 `?TlsClientSession`）。在 TLS 1.3 中会话票据在握手后才到达：请在套接字完成读操作后再查询该属性，勿专门插入阻塞式读；读后仍为 `None` 说明服务端尚未下发或不下发票据（参见 [TlsClientSession](tls_package_classes.md#class-tlsclientsession)）。
 - clientConfig!: [TlsClientConfig](tls_package_structs.md#struct-tlsclientconfig) - 客户端配置，默认为 [TlsClientConfig](tls_package_structs.md#struct-tlsclientconfig)()。
 
 返回值：
