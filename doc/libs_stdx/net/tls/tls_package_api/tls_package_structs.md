@@ -451,7 +451,7 @@ main() {
 public mut prop serverName: ?String
 ```
 
-功能：TLS 客户端的服务器名称指示（SNI，Server Name Indication）配置，属于 TLS 握手扩展字段。客户端在 TLS 握手时，向服务端声明想要访问的主机域名，让服务端返回对应域名的证书，并按该域名校验服务器证书（RFC 6125 主机名校验）。`verifyMode` 为 `TrustAll` 或 `CustomVerify` 时不执行该校验：`TrustAll` 跳过证书校验，`CustomVerify` 下证书校验（含主机名校验）由用户回调负责。设置为 None 或空字符串时，由上层使用方决定 SNI 与证书校验行为：直接使用 `TlsSocket.client` 握手时不向服务端传递 SNI 扩展字段，也不进行证书主机名校验，服务端将使用当前 IP 的默认证书响应；通过 `stdx.net.http` 客户端发起请求时，仅当本配置为 None（而非空字符串）时，才使用请求 URL 中的主机名作为 SNI 并校验服务器证书（URL 主机名为空时握手失败）。
+功能：TLS 客户端的服务器名称指示（SNI，Server Name Indication）配置，属于 TLS 握手扩展字段。客户端在 TLS 握手时，向服务端声明想要访问的主机域名，让服务端返回对应域名的证书，并按该域名校验服务器证书（RFC 6125 主机名校验）。根据 RFC 6066 第 3 节，SNI 必须是不带尾随点的主机域名，不允许使用 IP 字面量：设置为 IP 字面量时不向服务端传递 SNI 扩展字段，设置为以点结尾的主机名时会先剥离尾随点再发送；服务器证书校验同样会剥离尾随点后进行匹配，IP 字面量按设置原值参与校验。`verifyMode` 为 `TrustAll` 或 `CustomVerify` 时不执行该校验：`TrustAll` 跳过证书校验，`CustomVerify` 下证书校验（含主机名校验）由用户回调负责。设置为 None 或空字符串时，由上层使用方决定 SNI 与证书校验行为：直接使用 `TlsSocket.client` 握手时不向服务端传递 SNI 扩展字段，也不进行证书主机名校验，服务端将使用当前 IP 的默认证书响应；通过 `stdx.net.http` 客户端发起请求时，仅当本配置为 None（而非空字符串）时，才使用请求 URL 中的主机名作为 SNI 并校验服务器证书（URL 主机名为空时握手失败）。
 
 类型：?String
 
