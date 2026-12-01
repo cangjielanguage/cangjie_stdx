@@ -49,6 +49,11 @@ public class TlsSocket <: TlsConnection & Equatable<TlsSocket> & Hashable {
 
     /**
      * Creates a client TLS stream connected to the specified peer.
+     * The peer host name should be provided via TlsClientConfig.serverName for
+     * SNI and certificate hostname verification; without it, no hostname
+     * verification is performed. The verification is skipped when verifyMode
+     * is TrustAll, and with CustomVerify the user callback is responsible for
+     * certificate verification including the host name.
      * Can be optionally configured to resume a TLS session by TlsClientSession instance.
      * However having a session doesn't guarantee that it will be successfully resumed,
      * in which case a full TLS handshake will happen and handshake() still may fail for some reason.

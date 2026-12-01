@@ -56,7 +56,16 @@ public struct TlsClientConfig <: TlsConfig {
     }
 
     /**
-     * specific domain name to request (SNI) or None to not request
+     * specific domain name to request (SNI) or None to not request.
+     * When set to a non-empty value, the server certificate is also verified
+     * against this name (RFC 6125 hostname verification), except when
+     * verifyMode is TrustAll or CustomVerify: with CustomVerify the user
+     * callback is responsible for all certificate verification, including
+     * the host name.
+     * When None or empty, a direct TlsSocket.client handshake sends no SNI
+     * extension and performs no hostname verification; stdx.net.http clients
+     * fall back to the request URL host (and verify the certificate against
+     * it) only when serverName is None.
      */
     public mut prop serverName: ?String {
         get() {
