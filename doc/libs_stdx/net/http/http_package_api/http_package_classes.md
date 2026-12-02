@@ -218,7 +218,7 @@ main(): Unit {
 public prop httpProxy: String
 ```
 
-功能：获取客户端 http 代理，默认使用系统环境变量 http_proxy 的值，用字符串表示，格式为：`"http://host:port"`，例如：`"http://192.168.1.1:80"`。
+功能：获取客户端 http 代理，仅对目标 URL 为 `http` 协议的请求生效；[httpsProxy](#prop-httpsproxy) 未配置时，`https` 协议的目标将直连、不会回退使用该代理。默认使用系统环境变量 http_proxy 的值，用字符串表示，格式为：`"http://host:port"`，例如：`"http://192.168.1.1:80"`。
 
 类型：String
 
@@ -267,7 +267,7 @@ main(): Unit {
 public prop httpsProxy: String
 ```
 
-功能：获取客户端 https 代理，默认使用系统环境变量 https_proxy 的值，用字符串表示，格式为：`"http://host:port"`，例如：`"http://192.168.1.1:443"`。
+功能：获取客户端 https 代理，仅对目标 URL 为 `https` 协议的请求（含基于 TLS 的 HTTP/2）生效；[httpProxy](#prop-httpproxy) 未配置时，`http` 协议的目标将直连、不会回退使用该代理。默认使用系统环境变量 https_proxy 的值，用字符串表示，格式为：`"http://host:port"`，例如：`"http://192.168.1.1:443"`。
 
 类型：String
 
@@ -1820,7 +1820,7 @@ public func headerTableSize(size: UInt32): ClientBuilder
 public func httpProxy(addr: String): ClientBuilder
 ```
 
-功能：设置客户端 http 代理，默认使用系统环境变量 http_proxy 的值。
+功能：设置客户端 http 代理，仅对目标 URL 为 `http` 协议的请求生效；[httpsProxy](#func-httpsproxystring) 未配置时，`https` 协议的目标将直连、不会回退使用该代理。默认使用系统环境变量 http_proxy 的值。
 
 参数：
 
@@ -1840,7 +1840,7 @@ public func httpProxy(addr: String): ClientBuilder
 public func httpsProxy(addr: String): ClientBuilder
 ```
 
-功能：设置客户端 https 代理，默认使用系统环境变量 https_proxy 的值。
+功能：设置客户端 https 代理，仅对目标 URL 为 `https` 协议的请求（含基于 TLS 的 HTTP/2）生效；[httpProxy](#func-httpproxystring) 未配置时，`http` 协议的目标将直连、不会回退使用该代理。默认使用系统环境变量 https_proxy 的值。
 
 参数：
 

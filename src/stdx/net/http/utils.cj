@@ -364,6 +364,18 @@ func requestForLog(req: HttpRequest): String {
     return str.toString()
 }
 
+// Strip userinfo from a proxy URL before writing it into a log, so that embedded
+// credentials (e.g. "http://user:pass@proxy:8080") are not persisted into logs.
+// "host" keeps IPv6 brackets and omits the port when absent.
+func safeProxyUrl(proxy: String): String {
+    try {
+        let url = URL.parse(proxy)
+        return "${url.scheme}://${url.host}"
+    } catch (_) {
+        return "<proxy>"
+    }
+}
+
 /*
  * Prepare a TLS client config for a handshake that targets `hostName`.
  *

@@ -68,7 +68,7 @@ Type: UInt32
 public prop httpProxy: String
 ```
 
-Functionality: Gets the client's HTTP proxy. By default uses the system environment variable `http_proxy`. Represented as a string in the format: `"http://host:port"`, e.g., `"http://192.168.1.1:80"`.
+Functionality: Gets the client's HTTP proxy, which applies only to requests whose target URL uses the `http` scheme; when [httpsProxy](#prop-httpsproxy) is not configured, `https` targets connect directly and do not fall back to this proxy. By default uses the system environment variable `http_proxy`. Represented as a string in the format: `"http://host:port"`, e.g., `"http://192.168.1.1:80"`.
 
 Type: String
 
@@ -78,7 +78,7 @@ Type: String
 public prop httpsProxy: String
 ```
 
-Functionality: Gets the client's HTTPS proxy. By default uses the system environment variable `https_proxy`. Represented as a string in the format: `"http://host:port"`, e.g., `"http://192.168.1.1:443"`.
+Functionality: Gets the client's HTTPS proxy, which applies only to requests whose target URL uses the `https` scheme (including HTTP/2 over TLS); when [httpProxy](#prop-httpproxy) is not configured, `http` targets connect directly and do not fall back to this proxy. By default uses the system environment variable `https_proxy`. Represented as a string in the format: `"http://host:port"`, e.g., `"http://192.168.1.1:443"`.
 
 Type: String
 
@@ -638,7 +638,7 @@ Return Value:
 public func httpProxy(addr: String): ClientBuilder
 ```
 
-Function: Set the client's HTTP proxy. By default, it uses the value of the system environment variable `http_proxy`.
+Function: Set the client's HTTP proxy, which applies only to requests whose target URL uses the `http` scheme; when [httpsProxy](#func-httpsproxystring) is not configured, `https` targets connect directly and do not fall back to this proxy. By default, it uses the value of the system environment variable `http_proxy`.
 
 Parameters:
 
@@ -654,7 +654,7 @@ Return Value:
 public func httpsProxy(addr: String): ClientBuilder
 ```
 
-Function: Set the client's HTTPS proxy. By default, it uses the value of the system environment variable `https_proxy`.
+Function: Set the client's HTTPS proxy, which applies only to requests whose target URL uses the `https` scheme (including HTTP/2 over TLS); when [httpProxy](#func-httpproxystring) is not configured, `http` targets connect directly and do not fall back to this proxy. By default, it uses the value of the system environment variable `https_proxy`.
 
 Parameters:
 

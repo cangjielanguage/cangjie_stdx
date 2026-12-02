@@ -31,6 +31,8 @@ class HttpClient1 <: HttpClient {
     let httpProxy: String
     let httpsProxy: String
     var isClosed = false
+    // the cross-scheme proxy bypass warning is emitted at most once per client
+    let crossSchemeProxyWarned = AtomicBool(false)
 
     HttpClient1(let client: Client) {
         httpProxy = client.httpProxy
@@ -62,9 +64,13 @@ class HttpClient1 <: HttpClient {
             case ("http", true) => (AddrPort(request.url.hostName, request.url.port.ifEmpty("80")), None<AddrPort>, false,
                 false)
             // https proxy
-            case ("https", false) => noProxyTarget(request, httpsProxy, "443", "80")
+            case ("https", false) =>
+                warnIfCrossSchemeProxyIgnored("https", request)
+                noProxyTarget(request, httpsProxy, "443", "80")
             // http proxy
-            case ("http", false) => noProxyTarget(request, httpProxy, "80", "80")
+            case ("http", false) =>
+                warnIfCrossSchemeProxyIgnored("http", request)
+                noProxyTarget(request, httpProxy, "80", "80")
             case _ => throw HttpException("Invalid protocol scheme: '${request.url.scheme}'.")
         }
 
@@ -99,6 +105,36 @@ class HttpClient1 <: HttpClient {
         }
 
         return httpEngine.sendRequest(request, isToProxy, isToHttpsProxy)
+    }
+
+    // Proxies are scheme-scoped: httpProxy serves "http" targets and httpsProxy serves "https"
+    // targets, following the "http_proxy"/"https_proxy" environment variable convention. When the
+    // proxy for the target scheme is absent, targets connect directly; a proxy configured for the
+    // other scheme is silently ignored. Warn once per HttpClient1 instance (the HTTP/1.1 and
+    // HTTP/2 clients behind one Client each emit their own warning) so the bypass is visible.
+    // The one-shot flag is consumed only when the warning is actually emitted.
+    private func warnIfCrossSchemeProxyIgnored(targetScheme: String, request: HttpRequest): Unit {
+        // internal CONNECT tunnel requests built by getTunnelConnector target the proxy address
+        // itself, so their url scheme is always "http" regardless of the target scheme; the
+        // tunnel is the httpsProxy being honored, not a bypass, so never warn for them
+        if (request.method == "CONNECT") {
+            return
+        }
+        let crossProxyIgnored = if (targetScheme == "https") {
+            httpsProxy.isEmpty() && !httpProxy.isEmpty()
+        } else {
+            httpProxy.isEmpty() && !httpsProxy.isEmpty()
+        }
+        if (crossProxyIgnored && client.logger.enabled(LogLevel.WARN)
+            && crossSchemeProxyWarned.compareAndSwap(false, true)) {
+            let (crossScheme, crossProxy) = if (targetScheme == "https") {
+                ("http", httpProxy)
+            } else {
+                ("https", httpsProxy)
+            }
+            httpLogWarn(client.logger,
+                "[HttpClient1#request] ${crossScheme}Proxy '${safeProxyUrl(crossProxy)}' does not apply to ${targetScheme} targets; this request to host:${request.url.hostName} connects directly. Configure ${targetScheme}Proxy (or the ${targetScheme}_proxy environment variable) if proxying is intended.")
+        }
     }
 
     func noProxyTarget(request: HttpRequest, proxy: String, targetPort: String, proxyPort: String): (AddrPort, Option<AddrPort>, Bool, Bool) {
@@ -666,9 +702,10 @@ class HttpEngine1 {
         if (!proxyAuth.isEmpty()) {
             headers.add("proxy-authorization", proxyAuth)
         }
-        let proxyUrl = URL.parse(client.httpsProxy)
-        let safeProxyUrl = "${proxyUrl.scheme}://${proxyUrl.hostName}:${proxyUrl.port}"
-        httpLogDebug(logger, "[HttpEngine1#getTunnelConnector] Client1_1 getTunnelConnector,https proxy:${safeProxyUrl}")
+        if (logger.enabled(LogLevel.DEBUG)) {
+            httpLogDebug(logger,
+                "[HttpEngine1#getTunnelConnector] Client1_1 getTunnelConnector,https proxy:${safeProxyUrl(client.httpsProxy)}")
+        }
         let req = HttpRequestBuilder().connect().url(client.httpsProxy).version(HTTP1_1).setHeaders(headers).build()
         let (resp, conn) = httpClient1.connect(req)
         return conn.getOrThrow()
