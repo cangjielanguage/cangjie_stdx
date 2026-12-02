@@ -75,6 +75,8 @@ Server 端根据 Client 端请求，创建对应的 ProtocolService 实例，同
 
 按照协议，HTTP/1.1 中，升级后的 WebSocket 连接是建立在 tcp/tls 连接之上；HTTP/2 中，升级后的 WebSocket 连接是建立在 HTTP/2 connection 的一个 stream 之上。HTTP/1.1 中，close 最终会直接关闭 tcp/tls 连接；HTTP/2 中，close 只会关闭 connection 上的一个 stream。
 
+无论是 HTTP/1.1 还是 HTTP/2，server 端 handler 返回后升级后的连接/流均交由 WebSocket 会话持有：handler 可以在完成升级后直接返回，整个会话在 handler 之外进行；会话结束后需显式调用 close（如 WebSocket 的 closeConn）收尾。因此 handler 返回不会关闭升级后的连接/流，未显式关闭的资源将随连接关闭由框架回收。
+
 ## API 列表
 
 ### 函数

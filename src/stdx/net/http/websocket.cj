@@ -658,6 +658,9 @@ public class WebSocket {
                     replyUpgradeResponse2(httpConn, subProtocol, responseHeader)
                     let websocketConn = WebSocketConn2(httpConn)
                     ctx.upgraded = true
+                    // mark the successful upgrade: the stream is hijacked by the WebSocket
+                    // session and must stay alive after the handler returns (issue 1102)
+                    httpConn.connectUpgraded = true
                     WebSocket(websocketConn, subProtocol, false)
                 case _ => throw WebSocketException(
                     "Unsupported connection type: only HTTP/1.1 or HTTP/2.0 to WebSocket upgrade is supported.")

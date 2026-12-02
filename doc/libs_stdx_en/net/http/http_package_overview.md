@@ -76,6 +76,8 @@ Per protocol:
 - In HTTP/1.1, closing terminates the TCP/TLS connection.
 - In HTTP/2, closing only terminates the stream on the connection.
 
+For both HTTP/1.1 and HTTP/2, the upgraded connection/stream is owned by the WebSocket session once the server-side handler returns: the handler may return right after the upgrade and the whole session can be driven outside the handler; close (such as WebSocket.closeConn) must be called explicitly when the session ends. Therefore, handler return does not close the upgraded connection/stream, and resources not closed explicitly are reclaimed by the framework when the connection is closed.
+
 ## API List
 
 ### Functions
