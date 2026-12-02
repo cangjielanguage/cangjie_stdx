@@ -45,7 +45,7 @@ Macro attributes:
 
 **Common rules**:
 
-- Contract inheritance does not happen by default; parent type contracts are inherited only when an `inherits` clause is explicitly written. The type-level `variable` is an exception and is always inherited automatically from the direct parent type carrying contracts.
+- Contract inheritance does not happen by default; parent type contracts are inherited only when an `inherits` clause is explicitly written. When the implementing type carries a type-level `@Contract`, the type-level `variable` is inherited automatically from the direct parent type carrying contracts (no explicit `inherits from` clause is needed).
 - Names of the same kind of contract on the same function declaration must be distinct from each other; contracts of different kinds may share names. Contract names newly declared on an overriding function must not coincide with the names of the same kind of contract in the parent type (unless that name is explicitly inherited).
 - Properties declare the clauses for reading and writing via `get` / `set` respectively. In the `set` clause, `value` refers to the actual argument of the setter.
 - Names in contract expressions follow the ordinary scoping rules of the language; the macro never promotes a bare name to a field access. When a function or constructor argument shares its name with a field, a bare reference denotes the argument, not the field — the condition may then hold vacuously. Qualify field reads with `this.<field>` in that case.
