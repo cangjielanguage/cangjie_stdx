@@ -163,9 +163,10 @@ func parentMeta(ty: TypeSyntax, owner: Decl, diagnostics: ArrayList<Diagnostic>,
         case None =>
             diagnostics.add(
                 Diagnostic(
-                    "parent contract metadata is unavailable for `${name}`: the parent `@Contract` type must be " +
-                    "expanded before this type in the same package; cross-package inheritance needs a `.cmeta` record " +
-                    "produced by building the parent with CANGJIE_STDX_CONTRACT_PKG_NAME and CANGJIE_STDX_CONTRACT_META_DIR set",
+                    "`inherits from` cannot resolve contract metadata for `${name}`: the target type must carry " +
+                    "a type-level `@Contract` and be expanded before this type; a cross-package target also needs " +
+                    "its `.cmeta` record, produced by building it with CANGJIE_STDX_CONTRACT_PKG_NAME and " +
+                    "CANGJIE_STDX_CONTRACT_META_DIR set",
                     "contract inheritance", clauseTokens))
             return None
     }

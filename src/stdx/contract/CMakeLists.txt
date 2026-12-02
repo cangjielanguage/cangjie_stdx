@@ -43,6 +43,7 @@ set(CONTRACT_MACROS_VALIDATION_SRCS
     function.cj
     ghost.cj
     property.cj
+    static_read_context.cj
     type.cj
     CACHE INTERNAL "")
 
