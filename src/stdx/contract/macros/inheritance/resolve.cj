@@ -36,10 +36,8 @@ public func resolveTypeContract(contract: TypeContract, owner: Decl,
     // Canonical qualified form: keeps `ClauseOrigin.declaringType` comparisons and the
     // generated checker suffixes stable when `CANGJIE_STDX_CONTRACT_PKG_NAME` is set.
     let ownerName = canonicalDeclaringTypeName(declaredTypeName(owner))
-    let parameters = declaredTypeParameters(owner)
-    let arguments = formalTypeArguments(parameters)
     // This type's own member parameters: inherited clause conditions are renamed positionally
-    // from the parent's recorded names to these (#8) and call checkers with these (#9).
+    // from the parent's recorded names to these and call checkers with these.
     let childParams = collectChildMemberParams(owner)
 
     // Class-level auxiliary variables are always inherited from every annotated direct parent,
@@ -59,6 +57,8 @@ public func resolveTypeContract(contract: TypeContract, owner: Decl,
     // Newly declared and selectively inherited clauses follow the full-inheritance clauses.
     for (index in 0..contract.clauses.size) {
         let clause = contract.clauses[index]
+        let parameters = declaredTypeParameters(owner)
+        let arguments = formalTypeArguments(parameters)
         match (clause) {
             case TypeClause.Inherits(_) =>
                 // Already handled above.
@@ -133,7 +133,7 @@ func recordParentMemberAttrs(resolved: ResolvedTypeContract, superType: TypeNode
 
 /// Resolve `<type>` into its registered metadata, checking it names a direct parent type.
 func parentMeta(ty: TypeSyntax, owner: Decl, diagnostics: ArrayList<Diagnostic>,
-    clauseTokens: Tokens): ?(String, ContractMetaData, ArrayList<TypeNode>) {
+    clauseTokens: Tokens, requireDeclaredSuper!: Bool = true): ?(String, ContractMetaData, ArrayList<TypeNode>) {
     let node = match (ty.parsed) {
         case Some(value) where value is RefType || value is QualifiedType => value
         case _ =>
@@ -142,7 +142,9 @@ func parentMeta(ty: TypeSyntax, owner: Decl, diagnostics: ArrayList<Diagnostic>,
                     clauseTokens))
             return None
     }
-    if (!declaredSuper(node, owner)) {
+    // A type-level expansion owns the type header and can verify the target is a direct
+    // parent. A member-level expansion cannot, so it only requires the metadata.
+    if (requireDeclaredSuper && !declaredSuper(node, owner)) {
         diagnostics.add(
             Diagnostic("inheritance reference does not match a declared parent type: `${node.toTokens()}`",
                 "contract inheritance", clauseTokens))
@@ -258,8 +260,8 @@ func inheritParent(resolved: ResolvedTypeContract, meta: ContractMetaData,
     // The parent's attribute keys and clause bodies use its formal type parameters;
     // instantiate everything with the clause's actual arguments before the conflict checks
     // and merges, so lookups by the child's signatures succeed. Member clauses are adapted
-    // for the child scope at the same time: parameters are renamed positionally (#8) and
-    // materializable conditions become calls to the ancestor's public checkers (#9).
+    // for the child scope at the same time: parameters are renamed positionally and
+    // materializable conditions become calls to the ancestor's public checkers.
     let memberAttrs = instantiateAdaptedMemberAttrs(meta, actual, instantiation.childParams, diagnostics)
     let propertyAttrs = instantiatePropertyAttrs(meta.propertyAttrs, meta.typeArgs, actual, meta.valueNames)
     let memberAttrOrigins = instantiateMemberAttrOrigins(meta.memberAttrOrigins, meta.typeArgs, actual)
@@ -306,7 +308,6 @@ func resolveInvariantInherit(target: TypeInheritTarget, owner: Decl,
     diagnostics: ArrayList<Diagnostic>, arguments: ArrayList<TypeNode>, clauseIndex: Int64):
     ArrayList<ResolvedTypeClause> {
     let result = ArrayList<ResolvedTypeClause>()
-    let ownerName = declaredTypeName(owner)
     let ty = target.getType()
     var parentMemberName = ""
     var renamed: ?IdentifierSyntax = None
@@ -338,6 +339,7 @@ func resolveInvariantInherit(target: TypeInheritTarget, owner: Decl,
             return ArrayList<ResolvedTypeClause>()
         }
         matched = true
+        let ownerName = declaredTypeName(owner)
         result.add(renamedInvariantEntry(resolved, renamed, ClauseOrigin(ownerName, clauseIndex, arguments)))
     }
     if (!matched) {
@@ -404,8 +406,7 @@ func renameClauseTokens(tokens: Tokens, oldName: ?IdentifierSyntax, newName: Ide
         return replaceIdentifier(tokens, index, newName)
     }
     for (index in 0..tokens.size) {
-        let token = tokens[index]
-        if (token.kind != IDENTIFIER || token.value != old) {
+        if (tokens[index].kind != IDENTIFIER || tokens[index].value != old) {
             continue
         }
         let cursor = nextNonNewline(tokens, index + 1)
@@ -652,7 +653,7 @@ func reportOwnerConflicts(owner: String, names: HashSet<String>, scan: AttrConfl
 }
 
 /// A named `invariant` and a `variable` clause from different origins must not share a
-/// name (审计 47): both generate same-named members — the variable's storage/property and
+/// name: both generate same-named members — the variable's storage/property and
 /// the invariant's named checker — and the overlap otherwise only surfaces as a generic
 /// compiler `redefinition`. Same-origin clauses may share a name across kinds: a local
 /// `invariant b` and a local `variable b` generate disjoint members.
@@ -946,14 +947,15 @@ func recordAttrName(clause: FunctionClause, names: AttrNames): Unit {
         case FunctionClause.Throws(c) => addAttrName(c.name, "throws", names)
         case FunctionClause.Variable(c) => names.add("variable", c.name.name)
         case FunctionClause.Inherit(c) =>
-            let kind = match (c.kind) {
-                case InheritClauseKind.Requires => "requires"
-                case InheritClauseKind.Ensures => "ensures"
-                case InheritClauseKind.Throws => "throws"
-                case InheritClauseKind.Variable => "variable"
-            }
             match (c.target) {
-                case TypeInheritTarget.ByRename(_, newName, _) => names.add(kind, newName.name)
+                case TypeInheritTarget.ByRename(_, newName, _) =>
+                    let kind = match (c.kind) {
+                        case InheritClauseKind.Requires => "requires"
+                        case InheritClauseKind.Ensures => "ensures"
+                        case InheritClauseKind.Throws => "throws"
+                        case InheritClauseKind.Variable => "variable"
+                    }
+                    names.add(kind, newName.name)
                 case _ => ()
             }
     }

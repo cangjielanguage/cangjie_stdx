@@ -10,7 +10,8 @@ macro package stdx.contract.macros
 
 public import stdx.contract.runtime.{ContractCheckAssertException, ContractCheckEnsuresException, ContractCheckException, ContractCheckGhostStateException, ContractCheckInvariantException, ContractCheckLoopInvariantException, ContractCheckRequiresException, ContractCheckThrowsException, ContractVisibility, _contract_gateEnabled, contractCaptureSnapshot, contractCheckEnabled, contractEvalEnter, contractEvalExit, contractGhostGet, contractInEvaluation, disableContractChecks, isContractException}
 import stdx.contract.macros.generate.{ResolvedInvariant, absorbLocalFunctionContracts, absorbPropertyLocalContracts, declaresMemberInheritClause, genAssert, genClassContract, genConstructorContract, genConstructorFuncContract, genExtendContract, genFunction, genGhost, genInterfaceContract, genLoopInvariant, genPropertyContract, genStructContract, setterParameterName, storeDeferredMethodContract, storeDeferredPropertyContract}
-import stdx.contract.macros.parse.{parseContract, parseContractAssert, parseContractGhost, parseLoopInvariant, parsePropertyContract}
+import stdx.contract.macros.parse.{parseContract, parseContractAssert, parseContractGhost, parseFunctionContract, parseLoopInvariant, parsePropertyContract}
+import stdx.contract.macros.inheritance.{expandMemberInherits, methodSignatureKey}
 import stdx.contract.macros.syntax.{ContractSyntax, Diagnostic, FunctionClause, FunctionContract, PropContract, PropKind, TypeContract}
 import stdx.contract.macros.validation.{callableBlock, reportConstructorEnsuresReturn, validateConstructorContract, validateFunctionContract, validateGhostUsage, validatePropertyContract, validatePropertyGhostUsage, validateTypeContract}
 import stdx.contract.macros.tokens.isValue
@@ -117,8 +118,8 @@ public macro loopInvariant(definitions: Tokens, input: Tokens): Tokens {
  * demotion through `disableContractChecks`.
  *
  * Supported declaration kinds follow the documented restrictions (e.g. enum is not
- * supported, member contracts using `inherits` require an enclosing type contract,
- * constructor contracts do not support `ensures r: <expr>`). When the expansion fails
+ * supported, member property contracts using `inherits` require an enclosing type
+ * contract, constructor contracts do not support `ensures r: <expr>`). When the expansion fails
  * (a parse error or a validation error), a compile-time diagnostic is reported and the
  * original input tokens are returned unchanged, so error recovery does not change
  * program semantics.
@@ -227,11 +228,33 @@ func expandFunctionCallable(attr: Tokens, input: Tokens, contract: FunctionContr
         let isForeign = directFuncHasModifier(owner, "foreign")
         let hasBody = functionHasBody(owner)
         if (!isForeign && !hasBody) {
-            diagReport(DiagReportLevel.ERROR, attr,
-                "`@Contract` cannot annotate a function without a body; declare the contract on the enclosing type instead",
-                "Contract")
+            // A bodiless member may declare its contract. There is no body to
+            // instrument here, and without an enclosing type contract there is no metadata
+            // record where implementations could find the clauses, so ordinary clauses are
+            // never enforced. Warn about that instead of silently dropping them, then still
+            // resolve `inherits` so a missing or malformed target is diagnosed.
+            if (validateFunctionContract(contract, owner, hasBody: false)) {
+                if (hasNonInheritClause(contract)) {
+                    diagReport(DiagReportLevel.WARNING, attr,
+                        "a bodiless member contract without an enclosing type-level `@Contract` is not enforced: " +
+                        "no contract metadata is recorded for implementations, so only its `inherits` targets are checked",
+                        "Contract")
+                }
+                if (declaresMemberInheritClause(contract)) {
+                    resolveStandaloneMemberInherits(attr, input, owner)
+                }
+            }
             return input
         }
+    }
+    if (!insideParentContext("Contract") && owner.identifier.value != "init" &&
+        declaresMemberInheritClause(contract)) {
+        // A member-level `inherits` does not require the enclosing type to carry a
+        // type-level `@Contract`. The member macro cannot see the type header, so expansion
+        // resolves the target metadata directly and skips the declared-super check. The
+        // expanded contract is validated once inside `expandStandaloneMemberInherits`,
+        // instead of validating the raw clauses here and the expanded ones again there.
+        return expandStandaloneMemberInherits(attr, input, owner)
     }
     if (!validateFunctionContract(contract, owner)) {
         return input
@@ -242,14 +265,6 @@ func expandFunctionCallable(attr: Tokens, input: Tokens, contract: FunctionContr
     }
     if (insideParentContext("Contract")) {
         return expandDeferredCallable(attr, input, owner)
-    }
-    if (declaresMemberInheritClause(contract)) {
-        // Contract inheritance is defined on type members; a top-level function
-        // has no enclosing type whose parents could provide the contracts.
-        diagReport(DiagReportLevel.ERROR, attr,
-            "inherited function contracts require an enclosing type contract",
-            "contract inheritance")
-        return input
     }
     absorbLocalFunctionContracts(owner)
     genFunction(contract, owner)
@@ -277,6 +292,87 @@ func expandDeferredCallable(attr: Tokens, input: Tokens, owner: FuncDecl): Token
     } else {
         input
     }
+}
+
+/// Expand a member-level `inherits` without an enclosing type contract.
+func expandStandaloneMemberInherits(attr: Tokens, input: Tokens, owner: FuncDecl): Tokens {
+    let params = match (memberParameterNames(owner, input)) {
+        case Some(value) => value
+        case None => return input
+    }
+    let diagnostics = ArrayList<Diagnostic>()
+    let expanded = expandMemberInherits(attr, methodSignatureKey(owner), false, owner, diagnostics,
+        childParams: (params, directFuncHasModifier(owner, "static")),
+        requireDeclaredSuper: false, inlineInheritedChecks: true)
+    for (diagnostic in diagnostics) {
+        diagnostic.show()
+    }
+    if (!diagnostics.isEmpty()) {
+        return input
+    }
+    let parsed = parseFunctionContract(expanded) // cjlint-ignore !G.VAR.02 the parse result is shared by the error check, validation, ghost inspection and generation; narrowing would force a re-parse
+    if (parsed.hasError()) {
+        parsed.report()
+        return input
+    }
+    if (!validateFunctionContract(parsed.value, owner)) {
+        return input
+    }
+    validateGhostUsage(parsed.value.clauses, callableBlock({=> owner.block}), owner.funcParams)
+    absorbLocalFunctionContracts(owner)
+    genFunction(parsed.value, owner)
+}
+
+/// Resolve a bodiless member's `inherits` targets for diagnostics only.
+///
+/// A bodiless declaration has no body to instrument and, without an enclosing type
+/// contract, no metadata record where implementations could find it. Resolution still
+/// runs so a missing or malformed target is reported instead of silently ignored; the
+/// generated tokens are discarded.
+func resolveStandaloneMemberInherits(attr: Tokens, input: Tokens, owner: FuncDecl): Unit {
+    let params = match (memberParameterNames(owner, input)) {
+        case Some(value) => value
+        case None => return
+    }
+    let diagnostics = ArrayList<Diagnostic>()
+    expandMemberInherits(attr, methodSignatureKey(owner), false, owner, diagnostics,
+        childParams: (params, directFuncHasModifier(owner, "static")),
+        requireDeclaredSuper: false, inlineInheritedChecks: false)
+    for (diagnostic in diagnostics) {
+        diagnostic.show()
+    }
+}
+
+/// Whether the contract has a clause that would need a body or a metadata record to be
+/// enforced (`inherits` only pulls clauses from a target and is diagnosed separately).
+func hasNonInheritClause(contract: FunctionContract): Bool {
+    for (clause in contract.clauses) {
+        match (clause) {
+            case FunctionClause.Inherit(_) => ()
+            case _ => return true
+        }
+    }
+    false
+}
+
+/// Ordered parameter names of the inheriting member (positional rename targets).
+///
+/// A name that cannot be read would leave the list shorter than the real parameter list,
+/// silently disabling the positional rename and emitting conditions that reference
+/// undefined identifiers, so report and stop the expansion instead.
+func memberParameterNames(owner: FuncDecl, input: Tokens): ?ArrayList<String> {
+    let names = ArrayList<String>()
+    for (parameter in owner.funcParams) {
+        try {
+            names.add(parameter.identifier.value)
+        } catch (_: ASTException) {
+            diagReport(DiagReportLevel.ERROR, input,
+                "cannot read the name of a parameter of the inheriting member; member-level `inherits` requires named parameters",
+                "Contract")
+            return None
+        }
+    }
+    Some(names)
 }
 
 func expandPropertyContract(attr: Tokens, input: Tokens, contract: PropContract, declaration: Decl): Tokens {

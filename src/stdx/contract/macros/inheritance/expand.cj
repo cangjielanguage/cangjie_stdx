@@ -19,12 +19,12 @@ import std.collection.{ArrayList, HashMap, HashSet, contains, isEmpty}
 /// are excluded, other non-type contexts are not, so callers must only pass type-bearing streams.
 func substituteTypeArguments(tokens: Tokens, parameters: ArrayList<String>, arguments: ArrayList<TypeNode>): Tokens {
     let result = Tokens()
-    var previous = TokenKind.ILLEGAL
     var index = 0
     while (index < tokens.size) {
         let token = tokens[index]
         var replaced = false
-        if (token.kind == IDENTIFIER && previous != DOT && !followedByColon(tokens, index)) {
+        if (token.kind == IDENTIFIER && previousSignificantKind(tokens, index) != DOT &&
+            !followedByColon(tokens, index)) {
             if (let Some(replacement) <- substitutedIdentifier(token, parameters, arguments)) {
                 result.append(replacement)
                 replaced = true
@@ -32,9 +32,6 @@ func substituteTypeArguments(tokens: Tokens, parameters: ArrayList<String>, argu
         }
         if (!replaced) {
             result.append(token)
-        }
-        if (token.kind != NL) {
-            previous = token.kind
         }
         index += 1
     }
@@ -60,6 +57,18 @@ func followedByColon(tokens: Tokens, index: Int64): Bool {
         cursor += 1
     }
     cursor < tokens.size && tokens[cursor].kind == COLON
+}
+
+/// Kind of the last non-newline token before `index`, or `ILLEGAL` at the start of the stream.
+private func previousSignificantKind(tokens: Tokens, index: Int64): TokenKind {
+    var cursor = index - 1
+    while (cursor >= 0) {
+        if (tokens[cursor].kind != NL) {
+            return tokens[cursor].kind
+        }
+        cursor -= 1
+    }
+    ILLEGAL
 }
 
 /**
@@ -111,6 +120,26 @@ private func isCheckerCallCondition(tokens: Tokens): Bool {
         tokenText(tokens[index]).startsWith("_contract_member_cond_")
 }
 
+/// Whether any clause value references a checker materialized by a type-level expansion.
+///
+/// Such text is terminal: the original condition is no longer stored, so an inline
+/// expansion cannot replay it from the source clause.
+private func containsMaterializedChecker(clauses: ArrayList<FunctionClause>): Bool {
+    for (clause in clauses) {
+        match (clauseValueTokens(clause)) {
+            case Some(value) =>
+                for (token in value) {
+                    if (token.kind == IDENTIFIER &&
+                        tokenText(token).startsWith("_contract_member_cond_")) {
+                        return true
+                    }
+                }
+            case None => ()
+        }
+    }
+    false
+}
+
 /// Whether the condition carries a `$pre(...)` snapshot reference. Snapshots bind values
 /// before the body runs, which a checker method called from the post-state cannot receive,
 /// so such conditions keep their textual replay.
@@ -130,14 +159,10 @@ private func referencesAnyName(tokens: Tokens, names: HashSet<String>): Bool {
     if (names.isEmpty()) {
         return false
     }
-    var previous = TokenKind.ILLEGAL
     for (index in 0..tokens.size) {
-        let token = tokens[index]
-        if (token.kind == IDENTIFIER && previous != DOT && names.contains(tokenText(token))) {
+        if (tokens[index].kind == IDENTIFIER && previousSignificantKind(tokens, index) != DOT &&
+            names.contains(tokenText(tokens[index]))) {
             return true
-        }
-        if (token.kind != NL) {
-            previous = token.kind
         }
     }
     false
@@ -159,7 +184,7 @@ public func memberConditionIsMaterializable(condition: Tokens, variableNames: Ha
     !isCheckerCallCondition(condition) && !conditionHasPre(condition) && !referencesVariable
 }
 
-/// Token-level parameter renaming for inherited clause text (#8): a parent parameter name
+/// Token-level parameter renaming for inherited clause text: a parent parameter name
 /// becomes the child's positional counterpart. Member accesses (`x.y`), labels and other
 /// colon-followed identifiers (`[pos]`, `ret:`), and generated `_contract_*` names stay.
 private func alphaRenameTokens(tokens: Tokens, renames: HashMap<String, String>): Tokens {
@@ -167,19 +192,17 @@ private func alphaRenameTokens(tokens: Tokens, renames: HashMap<String, String>)
         return tokens
     }
     let result = Tokens()
-    var previous = TokenKind.ILLEGAL
     for (index in 0..tokens.size) {
         let token = tokens[index]
         // String interpolation is invisible at token level: renamed parameters inside
         // `${...}` would otherwise stay spelled with the parent's name.
         if (token.kind == STRING_LITERAL) {
             result.append(rewriteStringInterpolation(token, {inner => alphaRenameTokens(inner, renames)}))
-            previous = token.kind
             continue
         }
         var replaced = false
-        if (token.kind == IDENTIFIER && previous != DOT && !followedByColon(tokens, index) &&
-            !tokenText(token).startsWith("_contract_")) {
+        if (token.kind == IDENTIFIER && previousSignificantKind(tokens, index) != DOT &&
+            !followedByColon(tokens, index) && !tokenText(token).startsWith("_contract_")) {
             match (renames.get(tokenText(token))) {
                 case Some(name) =>
                     result.append(Token(IDENTIFIER, name))
@@ -190,14 +213,11 @@ private func alphaRenameTokens(tokens: Tokens, renames: HashMap<String, String>)
         if (!replaced) {
             result.append(token)
         }
-        if (token.kind != NL) {
-            previous = token.kind
-        }
     }
     result
 }
 
-/// The checker call replacing a materializable clause condition (#9): the ancestor's public
+/// The checker call replacing a materializable clause condition: the ancestor's public
 /// checker receives the child's arguments positionally (the method parameters, plus the
 /// named result binding for `ensures`). Static ancestors call without a receiver.
 func checkerCallTokens(checkerName: String, childParams: ArrayList<String>, instance: Bool,
@@ -287,6 +307,36 @@ func inheritedConditionVariableNames(clauses: ArrayList<FunctionClause>): HashSe
     variableNames
 }
 
+/// Variable names available to the inheriting member's own scope: directly declared
+/// `variable` clauses plus variables pulled in by `inherits variable ...`.
+func declaredContractVariableNames(clauses: ArrayList<FunctionClause>): HashSet<String> {
+    let names = HashSet<String>()
+    for (clause in clauses) {
+        match (clause) {
+            case FunctionClause.Variable(c) => names.add(c.name.name)
+            case FunctionClause.Inherit(inherit) =>
+                if (let Some(name) <- declaredInheritVariableName(inherit)) {
+                    names.add(name)
+                }
+            case _ => ()
+        }
+    }
+    names
+}
+
+/// The variable name introduced by an `inherits variable ...` clause, if it inherits one.
+private func declaredInheritVariableName(inherit: FunctionInheritClause): ?String {
+    match (inherit.kind) {
+        case InheritClauseKind.Variable =>
+            match (inheritTargetName(inherit)) {
+                case Some((target, Some(name))) => Some(name.name)
+                case Some((target, None)) => Some(target)
+                case None => None
+            }
+        case _ => None
+    }
+}
+
 /// The value-bearing token stream of a clause (conditions and initializers); declarations
 /// and inherit clauses carry no value references.
 func clauseValueTokens(clause: FunctionClause): ?Tokens {
@@ -373,8 +423,8 @@ class InheritedMemberParams {
 }
 
 /// Rebuild an inherited member attribute for the child scope: `requires`/`ensures` conditions
-/// materialize as calls to the ancestor's public checkers where recorded (#9), all other
-/// conditions and initializers keep their text with the parameters renamed (#8).
+/// materialize as calls to the ancestor's public checkers where recorded, all other
+/// conditions and initializers keep their text with the parameters renamed.
 func adaptInheritedMemberAttrTokens(attr: Tokens, checkerBase: String, params: InheritedMemberParams,
     instance: Bool, diagnostics: ArrayList<Diagnostic>): Tokens {
     if (checkerBase == "" && params.parent.isEmpty()) {
@@ -390,11 +440,11 @@ func adaptInheritedMemberAttrTokens(attr: Tokens, checkerBase: String, params: I
             "contract inheritance", attr))
         return attr
     }
-    let context = InheritConditionContext(checkerBase, params.parent, params.child, instance,
-        inheritedConditionVariableNames(parsed.value.clauses), inheritedRenameMap(params.parent, params.child))
     let result = Tokens()
     var ordinal: Int64 = 0
     for (clause in parsed.value.clauses) {
+        let context = InheritConditionContext(checkerBase, params.parent, params.child, instance,
+            inheritedConditionVariableNames(parsed.value.clauses), inheritedRenameMap(params.parent, params.child))
         if (result.size > 0) {
             result.append(Token(SEMI))
         }
@@ -507,13 +557,12 @@ func substituteValueTokens(tokens: Tokens, parameters: ArrayList<String>, argume
         return substituteTypeArguments(tokens, parameters, arguments)
     }
     let result = Tokens()
-    var previous = TokenKind.ILLEGAL
     var index = 0
     while (index < tokens.size) {
         let token = tokens[index]
         var replaced = false
-        if (token.kind == IDENTIFIER && previous != DOT && !followedByColon(tokens, index) &&
-            !valueNames.contains(tokenText(token))) {
+        if (token.kind == IDENTIFIER && previousSignificantKind(tokens, index) != DOT &&
+            !followedByColon(tokens, index) && !valueNames.contains(tokenText(token))) {
             if (let Some(replacement) <- substitutedIdentifier(token, parameters, arguments)) {
                 result.append(replacement)
                 replaced = true
@@ -521,9 +570,6 @@ func substituteValueTokens(tokens: Tokens, parameters: ArrayList<String>, argume
         }
         if (!replaced) {
             result.append(token)
-        }
-        if (token.kind != NL) {
-            previous = token.kind
         }
         index += 1
     }
@@ -642,8 +688,8 @@ func substituteTypeClause(clause: TypeClause, parameters: ArrayList<String>, arg
  *
  * `memberKey` is the inheriting member's full signature key (`name(T1,T2)`) or property
  * name. `childParams` carries the inheriting method's ordered parameter names and staticness
- * so inherited conditions are renamed positionally (#8) and materialized as checker
- * calls (#9). Unmatched or ambiguous references are reported through `diagnostics`.
+ * so inherited conditions are renamed positionally and materialized as checker
+ * calls. Unmatched or ambiguous references are reported through `diagnostics`.
  *
  * @param attr Member contract attribute tokens.
  * @param memberKey Inheriting member's signature key or property name.
@@ -653,9 +699,13 @@ func substituteTypeClause(clause: TypeClause, parameters: ArrayList<String>, arg
  * @param childParams Ordered parameter names of the inheriting method plus its staticness.
  * @return The rebuilt attribute tokens, or `attr` unchanged when nothing is inherited.
  */
-public func expandMemberInherits(attr: Tokens, memberKey: String, isProperty: Bool, owner: Decl, // cjlint-ignore !G.FUN.01 public API signature is fixed
+// cjlint-ignore -start !G.FUN.01 public API signature is fixed
+public func expandMemberInherits(attr: Tokens, memberKey: String, isProperty: Bool, owner: Decl,
     diagnostics: ArrayList<Diagnostic>,
-    childParams!: (ArrayList<String>, Bool) = (ArrayList<String>(), false)): Tokens {
+    childParams!: (ArrayList<String>, Bool) = (ArrayList<String>(), false),
+    requireDeclaredSuper!: Bool = true,
+    inlineInheritedChecks!: Bool = false): Tokens {
+    // cjlint-ignore -end
     if (isProperty) {
         return expandPropertyInherits(attr, memberKey, owner, diagnostics)
     }
@@ -673,11 +723,14 @@ public func expandMemberInherits(attr: Tokens, memberKey: String, isProperty: Bo
     if (!hasInherit) {
         return attr
     }
+    let childVariableNames = declaredContractVariableNames(parsed.value.clauses)
     let result = Tokens()
     for (clause in parsed.value.clauses) {
         match (clause) {
             case FunctionClause.Inherit(inherit) =>
-                appendInheritedClause(result, expandInheritClause(inherit, InheritMemberSelector(memberKey, None),
+                appendInheritedClause(result, expandInheritClause(inherit,
+                    InheritMemberSelector(memberKey, None, requireDeclaredSuper: requireDeclaredSuper,
+                        inlineInheritedChecks: inlineInheritedChecks, childVariableNames: childVariableNames),
                     owner, diagnostics, childParams: childParams))
             case _ => appendInheritedClause(result, functionClauseTokens(clause))
         }
@@ -738,10 +791,48 @@ private func expandPropertyClauseTokens(kind: PropKind, body: FunctionClause, me
 class InheritMemberSelector {
     let key: String
     let kind: ?PropKind
+    let requireDeclaredSuper: Bool
+    // A standalone member expansion has no type-level generation in this type, so the
+    // ancestor's materialized checkers are not guaranteed to be reachable through `this.`;
+    // replay the condition text instead of calling them.
+    let inlineInheritedChecks: Bool
+    // Variables visible to the inheriting member; a replayed condition may only read a
+    // parent contract variable that the child also declares or inherits.
+    let childVariableNames: HashSet<String>
 
-    init(key: String, kind: ?PropKind) {
+    init(key: String, kind: ?PropKind, requireDeclaredSuper!: Bool = true,
+        inlineInheritedChecks!: Bool = false, childVariableNames!: HashSet<String> = HashSet<String>()) {
         this.key = key
         this.kind = kind
+        this.requireDeclaredSuper = requireDeclaredSuper
+        this.inlineInheritedChecks = inlineInheritedChecks
+        this.childVariableNames = childVariableNames
+    }
+}
+
+/// Clauses selected from the parent's published member attribute, the key they were read
+/// from, and the ordinal (among `requires`/`ensures`) that names their generated checker.
+class InheritedClauseMatch {
+    let items: ArrayList<FunctionClause>
+    let key: String
+    let ordinal: Int64
+
+    init(items: ArrayList<FunctionClause>, key: String, ordinal: Int64) {
+        this.items = items
+        this.key = key
+        this.ordinal = ordinal
+    }
+}
+
+/// Locate the parent contract clauses addressed by `selector`.
+private func matchInheritedClauses(meta: ContractMetaData, selector: InheritMemberSelector,
+    actual: ArrayList<TypeNode>, inherit: FunctionInheritClause, targetName: String): InheritedClauseMatch {
+    match (selector.kind) {
+        case Some(kind) =>
+            InheritedClauseMatch(matchPropertyInheritedClauses(meta, selector.key, kind, inherit, targetName), "", 0)
+        case None =>
+            let (items, key, ordinal) = matchMethodInheritedClauses(meta, selector.key, actual, inherit, targetName)
+            InheritedClauseMatch(items, key, ordinal)
     }
 }
 
@@ -751,36 +842,31 @@ class InheritMemberSelector {
 func expandInheritClause(inherit: FunctionInheritClause, selector: InheritMemberSelector, owner: Decl,
     diagnostics: ArrayList<Diagnostic>,
     childParams!: (ArrayList<String>, Bool) = (ArrayList<String>(), false)): Tokens {
-    var targetName = ""
-    var renamed: ?IdentifierSyntax = None
-    match (inherit.target) {
-        case TypeInheritTarget.ByMember(_, name) => targetName = name.name
-        case TypeInheritTarget.ByRename(_, newName, memberName) =>
-            targetName = memberName.name
-            renamed = newName
-        case TypeInheritTarget.ByType(_) => return Tokens()
+    let (targetName, renamed) = match (inheritTargetName(inherit)) {
+        case Some(target) => target
+        case None => return Tokens()
     }
     let ty = inherit.target.getType()
-    let (_, meta, actual) = match (parentMeta(ty, owner, diagnostics, inherit.tokens)) {
+    let (_, meta, actual) = match (
+        parentMeta(ty, owner, diagnostics, inherit.tokens,
+            requireDeclaredSuper: selector.requireDeclaredSuper)) {
         case Some(value) => value
         case None => return Tokens()
     }
-    var matched = ArrayList<FunctionClause>()
-    var matchedKey = ""
-    var matchedOrdinal: Int64 = 0
-    match (selector.kind) {
-        case Some(kind) => matched = matchPropertyInheritedClauses(meta, selector.key, kind, inherit, targetName)
-        case None =>
-            let (found, key, ordinal) = matchMethodInheritedClauses(meta, selector.key, actual, inherit, targetName)
-            matched = found
-            matchedKey = key
-            matchedOrdinal = ordinal
-    }
-    if (!validateInheritedMatch(matched, ty.tokens, targetName, inherit, diagnostics)) {
+    let matched = matchInheritedClauses(meta, selector, actual, inherit, targetName) // cjlint-ignore !G.VAR.02 the match feeds every validation step and the rebuild; narrowing would repeat the parent lookup
+    if (!validateInheritedMatch(matched.items, ty.tokens, targetName, inherit, diagnostics)) {
         return Tokens()
     }
-    let (parentParams, checkerBase) = inheritedCheckTarget(meta, matchedKey)
-    let parentClauses = inheritedMemberClauses(meta, matchedKey)
+    let parentClauses = inheritedMemberClauses(meta, matched.key) // cjlint-ignore !G.VAR.02 the clauses back three validation passes and the rebuild; narrowing would re-extract them
+    if (rejectMaterializedInline(parentClauses, selector, inherit, diagnostics)) {
+        return Tokens()
+    }
+    if (selector.inlineInheritedChecks &&
+        reportUnboundInheritedVariables(matched.items[0], parentClauses, selector.childVariableNames,
+            inherit, diagnostics)) {
+        return Tokens()
+    }
+    let (parentParams, checkerBase) = inheritedCheckTarget(meta, matched.key)
     if (let Some(captured) <- inheritedRenameCapture(parentParams, childParams[0], parentClauses)) {
         diagnostics.add(Diagnostic(
             "inherited contract variable `${captured}` is shadowed by the inheriting member's parameter of the same name",
@@ -788,10 +874,75 @@ func expandInheritClause(inherit: FunctionInheritClause, selector: InheritMember
         return Tokens()
     }
     let renames = inheritedRenameMap(parentParams, childParams[0])
-    rebuildInheritedClause(matched[0], renamed,
+    rebuildInheritedClause(matched.items[0], renamed,
         RebuildClauseContext(meta.typeArgs, actual, meta.valueNames,
-            inheritedConditionVariableNames(parentClauses), checkerBase, parentParams, childParams[0],
-            !childParams[1], matchedOrdinal, renames))
+            inheritedConditionVariableNames(parentClauses),
+            // A standalone expansion has no type-level artifact of this type, so the checker
+            // is not guaranteed to be reachable through `this.`; fall back to textual replay.
+            if (selector.inlineInheritedChecks) { "" } else { checkerBase },
+            parentParams, childParams[0], !childParams[1], matched.ordinal, renames))
+}
+
+/// The member name referenced by an `inherits` clause and its optional rename binding.
+private func inheritTargetName(inherit: FunctionInheritClause): ?(String, ?IdentifierSyntax) {
+    match (inherit.target) {
+        case TypeInheritTarget.ByMember(_, name) => Some((name.name, None))
+        case TypeInheritTarget.ByRename(_, newName, memberName) =>
+            Some((memberName.name, Some(newName)))
+        case TypeInheritTarget.ByType(_) => None
+    }
+}
+
+/// Whether an inline expansion must be rejected because the target condition was already
+/// materialized into a checker call by the target's type-level `@Contract`.
+///
+/// Such text is terminal: the original condition is no longer stored, and a standalone
+/// expansion has no type-level generation of its own that could host the checker call.
+private func rejectMaterializedInline(parentClauses: ArrayList<FunctionClause>,
+    selector: InheritMemberSelector, inherit: FunctionInheritClause,
+    diagnostics: ArrayList<Diagnostic>): Bool {
+    if (!selector.inlineInheritedChecks) {
+        return false
+    }
+    if (!containsMaterializedChecker(parentClauses)) {
+        return false
+    }
+    diagnostics.add(Diagnostic(
+        "standalone member `inherits` cannot replay a condition materialized by the target's type-level `@Contract`; declare a type-level `@Contract` on the enclosing type instead",
+        "contract inheritance", inherit.tokens))
+    true
+}
+
+/// A standalone expansion replays inherited condition text as-is. If that text reads a
+/// parent contract `variable` slot, the child must have a variable of the same name in
+/// scope; otherwise a same-named member of the enclosing type would silently capture the
+/// read and weaken the inherited condition.
+private func reportUnboundInheritedVariables(clause: FunctionClause,
+    parentClauses: ArrayList<FunctionClause>, childVariableNames: HashSet<String>,
+    inherit: FunctionInheritClause, diagnostics: ArrayList<Diagnostic>): Bool {
+    let valueTokens = match (clauseValueTokens(clause)) { // cjlint-ignore !G.VAR.02 the tokens are matched against every parent clause; narrowing would re-extract them per clause
+        case Some(tokens) => tokens
+        case None => return false
+    }
+    for (parentClause in parentClauses) {
+        if (let FunctionClause.Variable(variable) <- parentClause) {
+            let name = variable.name.name
+            if (childVariableNames.contains(name)) {
+                continue
+            }
+            let single = HashSet<String>()
+            single.add(name)
+            if (referencesAnyName(valueTokens, single)) {
+                diagnostics.add(Diagnostic(
+                    "standalone member `inherits` replays a condition that reads inherited contract variable `${name}`, " +
+                    "but the inheriting member does not declare or inherit it; add `inherits variable ${name}` " +
+                    "or declare `variable ${name}`",
+                    "contract inheritance", inherit.tokens))
+                return true
+            }
+        }
+    }
+    false
 }
 
 /// Collect the parent property clauses of `kind` whose label or name matches the reference.
@@ -946,8 +1097,8 @@ class RebuildClauseContext {
 /// Rebuild one inherited member contract clause with the child's type arguments. Clause
 /// conditions and initializers are value contexts, so the parent's value names are kept;
 /// the declared type of an inherited `variable` clause stays a type context. Parameters are
-/// renamed positionally (#8) before the type-argument substitution, and materializable
-/// `requires`/`ensures` conditions become calls to the ancestor's public checkers (#9).
+/// renamed positionally before the type-argument substitution, and materializable
+/// `requires`/`ensures` conditions become calls to the ancestor's public checkers.
 func rebuildInheritedClause(clause: FunctionClause, renamed: ?IdentifierSyntax,
     context: RebuildClauseContext): Tokens {
     let result = Tokens()
@@ -1142,8 +1293,8 @@ internal func substituteContract(contract: ResolvedTypeContract, substitution: T
         if (parsed.hasError()) {
             continue
         }
-        let origin = substituteClauseOrigin(resolved.origin, substitution.parameters, substitution.arguments)
         for (instantiated in parsed.value.clauses) {
+            let origin = substituteClauseOrigin(resolved.origin, substitution.parameters, substitution.arguments)
             let (inheritedStorage, inheritedInterface) = match (instantiated) {
                 case TypeClause.Variable(_) => (emitStorage, fromInterface)
                 case _ => (true, false)
