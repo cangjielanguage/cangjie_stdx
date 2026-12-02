@@ -155,7 +155,7 @@ public enum AtomicCondition {
 Expression(Expr)
 ```
 
-功能：表示式类型的条件。
+功能：表示表达式类型的条件。
 
 ### LetPatternCondition(LetPattern)
 
@@ -822,7 +822,7 @@ FloatLiteral
 IntergerLiteral
 ```
 
-功能：表示整形字面量，如 `1`。
+功能：表示整型字面量，如 `1`。
 
 ### RuneLiteral
 
