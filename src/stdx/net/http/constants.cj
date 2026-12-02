@@ -125,6 +125,24 @@ let MAX_STREAM_POOL_CAPACITY = 100
 let MAX_ARRAY_POOL_CAPACITY = 8192
 let ARRAY_POOL_THRESHOLD = 100
 
+// capacity of the record of recently closed stream ids, used to distinguish a reused
+// closed stream from a stream id that has never been created (RFC 9113 5.1, 5.1.1)
+const RECENT_CLOSED_ID_CAPACITY = 1024 // cjlint-ignore !G.VAR.02 : shared by the h2 server state machine
+
+// minimum interval between two RST_STREAM(STREAM_CLOSED) replies on closed streams,
+// limiting the reply rate under a malicious peer (memory DoS protection)
+let CLOSED_RST_MIN_INTERVAL = Duration.millisecond * 200 // cjlint-ignore !G.VAR.02 : shared by the h2 server state machine
+
+// upper bound of CONTINUATION frames of one fields block, together with the accumulated
+// block size limit (SettingsMaxHeaderListSize) it bounds the memory of a single
+// connection when a peer never sends END_HEADERS (RFC 9113 4.3)
+const MAX_CONTINUATION_FRAMES = 128 // cjlint-ignore !G.VAR.02 : shared by the h2 server state machine
+
+// hard cap of the adaptive CONTINUATION frame count limit: without it a huge
+// SettingsMaxHeaderListSize would inflate the limit to millions of frames, letting a
+// peer spin the connection read loop with tiny CONTINUATION frames (CPU exhaustion)
+const MAX_CONTINUATION_FRAMES_HARD_CAP = 65536 // cjlint-ignore !G.VAR.02 : shared by the h2 server state machine
+
 // read write buffer size
 const WRITE_CHUNK_SIZE = 4096
 const READ_CHUNK_SIZE = 4096

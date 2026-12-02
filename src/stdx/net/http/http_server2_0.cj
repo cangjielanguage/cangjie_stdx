@@ -9,8 +9,8 @@
 package stdx.net.http
 
 import std.sync.{Timer, Mutex, AtomicUInt32, AtomicBool, AtomicUInt8, AtomicUInt64}
-import std.net.{SocketAddress, StreamingSocket, SocketException}
-import std.collection.{ArrayList, HashMap}
+import std.net.{SocketAddress, StreamingSocket, SocketException, SocketTimeoutException}
+import std.collection.{ArrayList, HashMap, HashSet}
 import stdx.log.LogLevel
 import stdx.net.tls.common.TlsException
 import std.time.MonoTime
@@ -39,6 +39,20 @@ class HttpServer2 <: ProtocolService {
     private let streams = HashMap<UInt32, Stream>()
     private let streamsMutex = Mutex()
 
+    // ids of recently closed streams, used to distinguish a reused closed stream (stream
+    // error STREAM_CLOSED, RFC 9113 5.1) from a stream id that has never been created
+    // (connection error PROTOCOL_ERROR, RFC 9113 5.1.1)
+    private let recentClosedIds = BoundedIdRecord(RECENT_CLOSED_ID_CAPACITY)
+
+    // stream ids which have already been replied with a RST_STREAM(STREAM_CLOSED): a
+    // closed stream is rejected with at most one RST_STREAM, and the rejections are
+    // rate limited, so that a malicious peer cannot pump unbounded RST_STREAM frames
+    // into the response queue (memory DoS)
+    private let rstRepliedIds = BoundedIdRecord(RECENT_CLOSED_ID_CAPACITY)
+    // time of the last rejection reply, None means no reply has been sent yet
+    // (the first rejection is always replied, regardless of the connection age)
+    private var lastClosedRstTime: ?MonoTime = None
+
     private var lastClientStreamId = UInt32(0)
     private var lastPushStreamId = UInt32(0)
     private let activeClientStreamNum = AtomicUInt32(0)
@@ -52,6 +66,16 @@ class HttpServer2 <: ProtocolService {
 
     // quit means underlying tls connection is closed
     private var quit = AtomicBool(false)
+
+    // set when the GOAWAY frame of the error path has been queued (see close()), so
+    // that repeated close() calls do not queue more GOAWAY frames
+    private let errorGoawaySent = AtomicBool(false)
+
+    // set when the shutdown flow has been started: shutdown() registers the delayed
+    // close timer and runs the full cleanup, and must run at most once, otherwise a
+    // frame-level error loop (e.g. every response HEADERS failing to encode) would
+    // re-register a timer and repeat the cleanup on every frame
+    private let shutdownStarted = AtomicBool(false)
 
     // flow control on connection level
     var localWindow = AtomicUInt32(DEFAULT_WINDOW_SIZE)
@@ -170,10 +194,18 @@ class HttpServer2 <: ProtocolService {
             shutdown(shouldSleep: false)
         } catch (ce: HttpConnectionException) {
             close(ce.h2Error, ce.message)
+            // keep draining inbound data until the connection is closed, so that the peer
+            // can receive the GOAWAY frame reliably (RFC 9113 5.4.1): closing a socket
+            // with unread data may send a RST, which discards in-flight data on the peer.
+            // done by the read thread only, since close() may also be called by the
+            // write thread, which must not read the conn concurrently
+            drainInbound()
         } catch (he: HpackException) {
             close(CompressionError, he.message)
+            drainInbound()
         } catch (e: Exception) {
             close(H2Error.InternalError, e.toString())
+            drainInbound()
         }
 
         if (logger.enabled(LogLevel.DEBUG)) {
@@ -265,21 +297,10 @@ class HttpServer2 <: ProtocolService {
 
         // process other frames on stream
         // process flow control when receiving DATA frame
-        let (streamOp, isPurged) = getStream(frame.streamId)
+        let (streamOp, isPurged, historicalUnknown) = getStream(frame.streamId)
         match (streamOp) {
             case None =>
-                if (isPurged) {
-                    if (frame is DataFrame) {
-                        if (logger.enabled(LogLevel.TRACE)) {
-                            httpLogTrace(logger,
-                                "[HttpServer2#readFrames] Stream ${frame.streamId} is purged. Data frame received.")
-                        }
-                        processDataFlow(frame.payloadLen)
-                        windowUpdateOnDataConsumed(frame.payloadLen)
-                    }
-                } else {
-                    throw HttpConnectionException(ProtocolError, "Unexpected frame on idle stream '${frame.streamId}'.")
-                }
+                onStreamlessFrame(frame, isPurged, historicalUnknown)
             case Some(stream) =>
                 if (frame is DataFrame) {
                     if (logger.enabled(LogLevel.DEBUG)) {
@@ -295,6 +316,99 @@ class HttpServer2 <: ProtocolService {
                     }
                 }
                 preProcessStreamFrame(frame, stream)
+        }
+    }
+
+    /*
+     * Frames on a stream which is not present in the streams map (RFC 9113 5.1):
+     * 1. isPurged (a recently closed stream): PRIORITY/RST_STREAM/WINDOW_UPDATE are
+     *    ignored, a DATA frame still participates in the connection-level flow
+     *    control, and any other frame is rejected with a stream error of type
+     *    STREAM_CLOSED, so that the peer will not wait for a response on a dead
+     *    stream forever;
+     * 2. historicalUnknown (a client id lower than the latest one but evicted from
+     *    the bounded record): WINDOW_UPDATE/RST_STREAM are ignored and DATA is
+     *    treated as on a closed stream, since the id may belong to an evicted closed
+     *    stream and RFC 9113 5.1 allows receiving these frames on closed streams;
+     *    their payload has already been recycled by Frame.decode;
+     * 3. otherwise (an idle stream, never created): a connection error.
+     *
+     * @throws HttpConnectionException, if the frame arrives on an idle stream
+     */
+    private func onStreamlessFrame(frame: Frame, isPurged: Bool, historicalUnknown: Bool): Unit {
+        if (isPurged) {
+            onClosedStreamFrame(frame)
+        } else if (historicalUnknown && (frame is WindowUpdateFrame || frame is RstStreamFrame)) {
+            ()
+        } else if (historicalUnknown && frame is DataFrame) {
+            onClosedStreamFrame(frame)
+        } else {
+            throw HttpConnectionException(ProtocolError, "Unexpected frame on idle stream '${frame.streamId}'.")
+        }
+    }
+
+    /*
+     * Frames received on a closed stream (RFC 9113 5.1): PRIORITY, RST_STREAM and
+     * WINDOW_UPDATE frames are ignored, a DATA frame still participates in the
+     * connection-level flow control, and any other frame is rejected with a stream
+     * error of type STREAM_CLOSED, so that the peer will not wait for a response on
+     * a dead stream forever.
+     * Only frames whose payload is not recycled on decoding (DATA, PUSH_PROMISE,
+     * CONTINUATION) are recycled here: frames on a closed stream are not handed over
+     * to any stream for processing. The payload of RST_STREAM/WINDOW_UPDATE/... frames
+     * has already been recycled by Frame.decode, recycling it again would put the same
+     * ArrayWrapper into the shared ArrayPool twice.
+     *
+     * @throws HttpConnectionException, if the frame is an orphan CONTINUATION frame
+     */
+    private func onClosedStreamFrame(frame: Frame): Unit {
+        if (frame is DataFrame || frame is PushFrame || frame is ContinuationFrame) {
+            frame.recyclePayload(arrayPool)
+        }
+        if (frame is ContinuationFrame) {
+            // an orphan CONTINUATION frame is always a connection error, it must
+            // immediately follow its HEADERS frame (RFC 9113 4.3, 6.10)
+            throw HttpConnectionException(ProtocolError,
+                "Unexpected CONTINUATION frame on stream '${frame.streamId}'.")
+        }
+        if (frame is PriorityFrame || frame is RstStreamFrame || frame is WindowUpdateFrame) {
+            return
+        }
+        if (frame is DataFrame) {
+            processDataFlow(frame.payloadLen)
+            windowUpdateOnDataConsumed(frame.payloadLen)
+        }
+        rejectClosedStream(frame.streamId)
+    }
+
+    /*
+     * Reject frames on a closed stream with a stream error of type STREAM_CLOSED
+     * (RFC 9113 5.1). The stream is already purged, so the RST_STREAM frame is sent
+     * to the write thread directly.
+     * Called by the read thread only (readFrames/readAndProcessFields), so the
+     * bookkeeping below needs no lock.
+     */
+    private func rejectClosedStream(streamId: UInt32): Unit {
+        // a closed stream is replied with at most one RST_STREAM, and the replies are
+        // rate limited globally: this is a courtesy feedback, a malicious peer keeping
+        // sending frames on closed streams must not be able to pump unbounded
+        // RST_STREAM frames into the response queue (memory DoS)
+        let rateLimited = match (lastClosedRstTime) {
+            case Some(t) => MonoTime.now() - t < CLOSED_RST_MIN_INTERVAL
+            case None => false
+        }
+        if (rstRepliedIds.contains(streamId) || rateLimited) {
+            return
+        }
+        if (logger.enabled(LogLevel.DEBUG)) {
+            httpLogDebug(logger,
+                "[HttpServer2#rejectClosedStream] reject frame on closed stream '${streamId}' with RST_STREAM(STREAM_CLOSED).")
+        }
+        lastClosedRstTime = Some(MonoTime.now())
+        rstRepliedIds.record(streamId)
+        if (!responseQueue.send(RstStreamFrame(streamId, StreamClosed.code), CONTROL_PRIORITY) &&
+            logger.enabled(LogLevel.DEBUG)) {
+            httpLogDebug(logger, "[HttpServer2#rejectClosedStream] connection closed, send RST_STREAM failed.")
         }
     }
 
@@ -338,11 +452,13 @@ class HttpServer2 <: ProtocolService {
     private func readAndProcessFields(hf: HeadersFrame): Unit {
         let streamId = hf.streamId
 
-        let streamOp: ?Stream = match (getStream(streamId)) { // (streamOp, isPurged)
+        let (streamOp, isPurged, historicalUnknown) = getStream(streamId)
+        let stream: ?Stream = match ((streamOp, isPurged, historicalUnknown)) {
             // an existed stream (trailers may received on existed streams)
-            case (Some(v), _) => v
-            // a new stream
-            case (None, false) => createClientStream(streamId, startReadTimer: true)
+            case (Some(v), _, _) => v
+            // a new stream; a decreasing id (never created or evicted from the record)
+            // is rejected by verifyClientStreamId with a connection error
+            case (None, false, _) => createClientStream(streamId, startReadTimer: true)
             // a purged stream, we should decode and then discard the fields
             case _ => None
         }
@@ -352,8 +468,15 @@ class HttpServer2 <: ProtocolService {
         // SETTINGS_MAX_FRAME_SIZE exceeds the envelope) must be rejected as
         // well. See readContinuationFieldBlocks and RFC 9113, sections
         // 10.5/10.5.1.
-        let blockLimit = min(decoder.maxHeaderListSize * MAX_HEADER_BLOCK_WIRE_FACTOR,
-            MAX_HEADER_BLOCK_WIRE_CAP)
+        // a zero SettingsMaxHeaderListSize is a broken peer configuration (no response
+        // header could ever be encoded): fall back to the wire cap instead of
+        // disabling the accumulated-size check entirely
+        let blockLimit = if (decoder.maxHeaderListSize == 0) {
+            MAX_HEADER_BLOCK_WIRE_CAP
+        } else {
+            min(decoder.maxHeaderListSize * MAX_HEADER_BLOCK_WIRE_FACTOR,
+                MAX_HEADER_BLOCK_WIRE_CAP)
+        }
         if (blockLimit > 0 && Int64(hf.fieldBlock.size) > blockLimit) {
             // release the payload before leaving
             hf.recyclePayload(arrayPool)
@@ -374,9 +497,18 @@ class HttpServer2 <: ProtocolService {
         // make sure payload has no slice
         hf.recyclePayload(arrayPool)
 
-        if (let Some(stream) <- streamOp) {
+        if (let Some(stream) <- stream) {
             let fieldsFrame = FieldsFrame(streamId, fieldsList, last: hf.streamEnd)
             preProcessStreamFrame(fieldsFrame, stream)
+        } else if (isPurged) {
+            // fields on a closed stream: the fields have been decoded to keep the HPACK
+            // state in sync, now reject them with a stream error (RFC 9113 5.1)
+            // HEADERS on stream 0 or on a push stream is a connection error
+            if (isPushStream(streamId)) {
+                throw HttpConnectionException(ProtocolError,
+                    "Unexpected HEADERS frame on stream '${streamId}'.")
+            }
+            rejectClosedStream(streamId)
         }
     }
 
@@ -388,7 +520,10 @@ class HttpServer2 <: ProtocolService {
      * The first HEADERS frame has already been checked by the caller; an
      * adversary can still keep the header block open (never set END_HEADERS)
      * to grow memory unboundedly before any validation happens, so the
-     * accumulated size is re-checked on every CONTINUATION frame.
+     * accumulated size is re-checked on every CONTINUATION frame, and the
+     * number of CONTINUATION frames is bounded as well: a peer splitting a
+     * legitimate block into tiny frames must not keep the read loop spinning
+     * on a single connection indefinitely.
      * NOTE: maxHeaderListSize bounds the decoded header list size
      * (RFC 9113, section 6.5.2); the wire envelope above it covers the
      * HPACK Huffman expansion (see MAX_HEADER_BLOCK_WIRE_FACTOR). The
@@ -404,8 +539,9 @@ class HttpServer2 <: ProtocolService {
      * CONTINUATION frames.
      *
      * @throws HttpConnectionException, if the accumulated block exceeds the
-     * wire envelope (ENHANCE_YOUR_CALM), the CONTINUATION sequence is missing
-     * or a CONTINUATION frame arrives on an unexpected stream (ProtocolError).
+     * wire envelope or the frame count limit (ENHANCE_YOUR_CALM), the
+     * CONTINUATION sequence is missing or a CONTINUATION frame arrives on an
+     * unexpected stream (ProtocolError).
      */
     private func readContinuationFieldBlocks(hf: HeadersFrame, streamId: UInt32,
         blockLimit: Int64): ArrayList<UInt8> {
@@ -414,25 +550,51 @@ class HttpServer2 <: ProtocolService {
         let fieldsBlocks = ArrayList<UInt8>()
         fieldsBlocks.add(all: hf.fieldBlock)
         var headerEnd = false
+        var frameCount = 0 // cjlint-ignore !G.VAR.02 : accumulated across iterations
+        // a large SettingsMaxHeaderListSize allows a large fields block, which may be
+        // split into more than the default number of CONTINUATION frames; the hard cap
+        // bounds the loop even under an inflated SettingsMaxHeaderListSize
+        let maxFrames = min(max(MAX_CONTINUATION_FRAMES, decoder.maxHeaderListSize / 1024 + 32), // cjlint-ignore !G.VAR.02 : precomputed bound
+            MAX_CONTINUATION_FRAMES_HARD_CAP)
         while (!headerEnd) {
-            let cf = Frame.read(conn, arrayPool: arrayPool).getOrThrow({
-                => HttpConnectionException(ProtocolError, "Expected CONTINUATION frame.")
-            }) as ContinuationFrame ?? throw HttpConnectionException(ProtocolError, // cjlint-ignore !G.EXP.03
-                "Expected CONTINUATION frame.")
-            if (cf.streamId != streamId) {
+            let frameOp = Frame.read(conn, maxFrameSize: localSettings[SettingsMaxFrameSize.code],
+                headerBuf: frameHeaderBuffer, arrayPool: arrayPool)
+            if (let Some(f) <- frameOp) {
+                let cf = match (f as ContinuationFrame) {
+                    case Some(c) => c
+                    case None =>
+                        // the CONTINUATION sequence is interrupted by another frame type:
+                        // recycle the payload only for frames whose payload is not already
+                        // recycled by Frame.decode (DATA/HEADERS/PUSH_PROMISE), recycling a
+                        // RST_STREAM/WINDOW_UPDATE/... payload here would put the same
+                        // ArrayWrapper into the shared ArrayPool twice
+                        if (f is DataFrame || f is HeadersFrame || f is PushFrame) {
+                            f.recyclePayload(arrayPool)
+                        }
+                        recycleFieldBlockPayloads(hf, cfs)
+                        throw HttpConnectionException(ProtocolError, "Expected CONTINUATION frame.")
+                }
+                if (cf.streamId != streamId) {
+                    recycleFieldBlockPayloads(hf, cfs, cf: cf)
+                    throw HttpConnectionException(ProtocolError,
+                        "Unexpected CONTINUATION frame on stream '${streamId}'.")
+                }
+                frameCount += 1
+                blockBytes += Int64(cf.fieldBlock.size)
+                if (frameCount > maxFrames || (blockLimit > 0 && blockBytes > blockLimit)) {
+                    recycleFieldBlockPayloads(hf, cfs, cf: cf)
+                    throw HttpConnectionException(EnhanceYourCalm,
+                        "The fields block on stream '${streamId}' exceeds the limits: '${frameCount}' CONTINUATION frames, '${blockBytes}' bytes accumulated.")
+                }
+                cfs.add(cf)
+                fieldsBlocks.add(all: cf.fieldBlock)
+                headerEnd = cf.headerEnd
+            } else {
+                // the connection closed before the CONTINUATION frame arrived:
+                // release the payloads read so far before leaving
                 recycleFieldBlockPayloads(hf, cfs)
-                throw HttpConnectionException(ProtocolError,
-                    "Unexpected CONTINUATION frame on stream '${streamId}'.")
+                throw HttpConnectionException(ProtocolError, "Expected CONTINUATION frame.")
             }
-            blockBytes += Int64(cf.fieldBlock.size)
-            if (blockLimit > 0 && blockBytes > blockLimit) {
-                recycleFieldBlockPayloads(hf, cfs, cf: cf)
-                throw HttpConnectionException(EnhanceYourCalm,
-                    "Accumulated header block size '${blockBytes}' exceeds maximum header list size '${blockLimit}'.")
-            }
-            cfs.add(cf)
-            fieldsBlocks.add(all: cf.fieldBlock)
-            headerEnd = cf.headerEnd
         }
         for (f in cfs) {
             f.recyclePayload(arrayPool)
@@ -552,16 +714,47 @@ class HttpServer2 <: ProtocolService {
                 shutdown(shouldSleep: false)
                 break
             } catch (e: HpackException) {
+                // keep consuming the response queue after close(): the GOAWAY frame
+                // queued by close() must be written out before the delayed shutdown
+                // closes the queue (1s later), otherwise it would never be delivered
                 close(H2Error.CompressionError, e.message)
-                break
             } catch (e: Exception) {
+                // see the comment above: keep writing so that the GOAWAY frame is
+                // delivered before the delayed shutdown
                 close(H2Error.InternalError, e.toString())
-                break
             }
         }
         if (logger.enabled(LogLevel.DEBUG)) {
             httpLogDebug(logger, "[HttpServer2#writeFrames] connection closed, write thread returned")
         }
+    }
+
+    /*
+     * Write a stream-level WINDOW_UPDATE/RST_STREAM frame. The stream may have been
+     * purged already (e.g. a RST_STREAM raised on a closed stream), write the frame
+     * anyway, otherwise the peer would get no feedback. The reference and its
+     * generation are taken under the mutex: streams is also mutated by the read
+     * thread, and the object may be purged and reused for another logical stream
+     * before postProcess runs outside the mutex.
+     */
+    private func writeStreamControlFrame(frame: Frame, stream: Box<Stream>): Bool {
+        let (streamOp, takenGeneration) = synchronized(streamsMutex) { // cjlint-ignore !G.VAR.02 : tuple destructure
+            match (streams.get(frame.streamId)) {
+                case Some(s) => (Some(s), s.generation.load())
+                case None => (Option<Stream>.None, 0u64)
+            }
+        }
+        if (let Some(s) <- streamOp) {
+            if (s.generation.load() == takenGeneration) {
+                stream.value = s
+                s.postProcess(frame)
+            }
+        }
+        if (logger.enabled(LogLevel.DEBUG)) {
+            httpLogDebug(logger, "[HttpServer2#writeFrames] write frame: ${frame}")
+        }
+        frame.writeTo(conn.bufferedWriter)
+        return true
     }
 
     private func writeFrame(stream: Box<Stream>, toWriteFrames: ArrayList<Frame>): Bool {
@@ -576,13 +769,7 @@ class HttpServer2 <: ProtocolService {
             return true
         }
         if (frame is WindowUpdateFrame || frame is RstStreamFrame) {
-            stream.value = streams.get(frame.streamId) ?? return true
-            stream.value.postProcess(frame)
-            if (logger.enabled(LogLevel.DEBUG)) {
-                httpLogDebug(logger, "[HttpServer2#writeFrames] write frame: ${frame}")
-            }
-            frame.writeTo(conn.bufferedWriter)
-            return true
+            return writeStreamControlFrame(frame, stream)
         }
 
         // DataFrame || FieldsFrame || UnblockFrame || ConnectRstStreamFrame
@@ -590,11 +777,17 @@ class HttpServer2 <: ProtocolService {
         if (!(frame is UnblockFrame)) {
             toWriteFrames.add(frame)
         }
-        // scan the whole queue instead of writing only the head frame: a DATA frame
-        // blocked by connection-level flow control must not prevent writing frames
-        // queued behind it on other streams (e.g. HEADERS, which are not flow-controlled)
-        // capacity 0: most requests hit no flow-control block, so the backing
-        // array is allocated lazily on first add instead of a default 16-slot array
+        return writeQueuedFrames(stream, toWriteFrames)
+    }
+
+    /*
+     * Scan the whole queue instead of writing only the head frame: a DATA frame
+     * blocked by connection-level flow control must not prevent writing frames
+     * queued behind it on other streams (e.g. HEADERS, which are not flow-controlled).
+     * The backing array of the queue is allocated lazily on first add (capacity 0)
+     * instead of a default 16-slot array: most requests hit no flow-control block.
+     */
+    private func writeQueuedFrames(stream: Box<Stream>, toWriteFrames: ArrayList<Frame>): Bool {
         var blockedStreams = ArrayList<UInt32>(0)
         var index = 0
         while (index < toWriteFrames.size) {
@@ -603,11 +796,26 @@ class HttpServer2 <: ProtocolService {
             // window is exhausted, the UnblockFrame triggered by a later connection-level
             // WINDOW_UPDATE can retry writing it
             let waitingFrame = toWriteFrames[index]
-            stream.value = match (streams.get(waitingFrame.streamId)) {
+            // take the reference and its generation under the mutex: the object may be
+            // purged and reused for another logical stream before postProcess runs
+            // outside the mutex (see the generation comment in writeStreamControlFrame)
+            let (waitingStreamOp, takenGeneration) = synchronized(streamsMutex) {
+                match (streams.get(waitingFrame.streamId)) {
+                    case Some(s) => (Some(s), s.generation.load())
+                    case None => (Option<Stream>.None, 0u64)
+                }
+            }
+            stream.value = match (waitingStreamOp) {
                 case Some(v) => v
                 case None =>
                     toWriteFrames.remove(at: index)
                     continue
+            }
+            // the object has been purged and reused for another logical stream between
+            // taking the reference and here: discard the frame of the dead stream
+            if (stream.value.generation.load() != takenGeneration) {
+                toWriteFrames.remove(at: index)
+                continue
             }
             // when stream is closed, but hasn't been purged yet, for example, write timeout,
             // queued data and fields frames should be discarded, in order to avoid blocking due to connection flow control
@@ -703,25 +911,34 @@ class HttpServer2 <: ProtocolService {
     /***************************************************** get stream *****************************************************/
     /*
      * look for stream in streams
-     * return tuple: (stream in streams, isPurged)
+     * return tuple: (stream in streams, isPurged, isUnknownHistoricalId)
+     * isPurged: the stream has been closed and purged (in the recent-closed record)
+     * isUnknownHistoricalId: a client-initiated id lower than the latest one which is
+     *     not in the recent-closed record, either an id that has never been created
+     *     (protocol violation, RFC 9113 5.1.1) or a closed stream evicted from the
+     *     bounded record. The caller decides: control frames are ignored, any other
+     *     frame raises a connection error.
      */
-    private func getStream(streamId: UInt32): (?Stream, Bool) {
+    private func getStream(streamId: UInt32): (?Stream, Bool, Bool) {
         synchronized(streamsMutex) {
             let streamOp = streams.get(streamId)
             if (!streamOp.isNone()) {
-                return (streamOp, false)
+                return (streamOp, false, false)
             }
             if (isPushStream(streamId)) {
                 if (streamId <= lastPushStreamId) {
-                    return (streamOp, true)
+                    return (streamOp, true, false)
                 } else {
-                    return (streamOp, false)
+                    return (streamOp, false, false)
                 }
             } else {
                 if (streamId <= lastClientStreamId) {
-                    return (streamOp, true)
+                    if (recentClosedIds.contains(streamId)) {
+                        return (streamOp, true, false)
+                    }
+                    return (streamOp, false, true)
                 } else {
-                    return (streamOp, false)
+                    return (streamOp, false, false)
                 }
             }
         }
@@ -1002,8 +1219,14 @@ class HttpServer2 <: ProtocolService {
      */
     // cjlint-ignore -end
     private func onPriorityUpdateRead(frame: PriorityUpdateFrame): Unit {
-        let (streamOp, isPurged) = getStream(frame.prioritizedId)
+        let (streamOp, isPurged, historicalUnknown) = getStream(frame.prioritizedId) // cjlint-ignore !G.VAR.02 : tuple destructure
         if (streamOp.isNone() && !isPurged) {
+            // the prioritized stream id must be a valid new client stream id (RFC 9113 5.1.1),
+            // otherwise the frame is ignored, see RFC 9218: unknown streams may be ignored
+            if (historicalUnknown || isPushStream(frame.prioritizedId) ||
+                frame.prioritizedId > MAX_STREAM_ID) {
+                return
+            }
             // do not create idle streams when the number of active client streams
             // already reaches the configured limit. Otherwise an adversary can flood
             // PRIORITY_UPDATE frames with never-seen stream ids without reading, and
@@ -1058,6 +1281,7 @@ class HttpServer2 <: ProtocolService {
                     case None => return
                     case Some(v) => streamPool?.put(v)
                 }
+                recordClosedStreamId(id)
                 if (logger.enabled(LogLevel.DEBUG)) {
                     httpLogDebug(logger,
                         "[HttpServer2#purgeStream] purgeStream, stream id: ${id}, size of streams: ${streams.size}")
@@ -1083,6 +1307,21 @@ class HttpServer2 <: ProtocolService {
         if (logger.enabled(LogLevel.TRACE)) {
             httpLogTrace(logger,
                 "[HttpServer2#purgeStream] activePushRstStreamNum = ${activePushRstStreamNum.load()}, activeClientRstStreamNum = ${activeClientRstStreamNum.load()}.")
+        }
+    }
+
+    /*
+     * Record a closed stream id in the recent-closed record. Must be called with
+     * streamsMutex held, when a stream is purged. When the record is full, the
+     * oldest id is evicted: a reused id evicted from the record is treated as an
+     * unknown historical id (see getStream).
+     * Push (even) stream ids are not recorded: they are handled by the
+     * lastPushStreamId branch of getStream and do not consume the record capacity
+     * of client stream ids.
+     */
+    private func recordClosedStreamId(id: UInt32): Unit {
+        if (!isPushStream(id)) {
+            recentClosedIds.record(id)
         }
     }
 
@@ -1142,22 +1381,70 @@ class HttpServer2 <: ProtocolService {
     }
 
     private func close(h2Error: H2Error, debugMsg: String) {
-        httpLogWarn(logger, "[HttpServer2#close] connection closing, ${debugMsg}")
         if (quit.load()) {
             if (logger.enabled(LogLevel.TRACE)) {
                 httpLogTrace(logger, "[HttpServer2#close] Already quit.")
             }
             return
         }
-        sendGoaway(h2Error, this.lastClientStreamId, debugMsg)
+        // the GOAWAY frame is queued only once on the error path: the write thread
+        // keeps consuming the response queue after close() so that the GOAWAY frame
+        // is written out before the delayed shutdown, and repeated calls (e.g. an
+        // exception on every frame while draining) must not queue more GOAWAY frames
+        // nor repeat the warning log
+        if (errorGoawaySent.compareAndSwap(false, true)) {
+            httpLogWarn(logger, "[HttpServer2#close] connection closing, ${debugMsg}")
+            sendGoaway(h2Error, this.lastClientStreamId, debugMsg)
+        }
         shutdown()
+    }
+
+    /*
+     * Keep reading and discarding inbound data until the connection is closed by the
+     * shutdown timer (or the peer closes the connection), so that closing the socket
+     * does not send a RST, which would swallow the GOAWAY frame already in flight.
+     * Must be called by the read thread only: close() may also be called by the write
+     * thread, which must not read the conn concurrently with the read thread.
+     */
+    private func drainInbound(): Unit {
+        if (conn.isClosed()) {
+            return
+        }
+        try {
+            let savedTimeout = conn.readTimeout
+            conn.readTimeout = Duration.millisecond * 100
+            while (!quit.load()) {
+                try {
+                    if (conn.read(Array<Byte>(READ_CHUNK_SIZE, repeat: 0)) <= 0) {
+                        break
+                    }
+                } catch (e: SocketTimeoutException) {
+                    // keep draining until the connection is closed
+                    ()
+                } catch (e: Exception) {
+                    break
+                }
+            }
+            try {
+                conn.readTimeout = savedTimeout
+            } catch (e: Exception) {
+                ()
+            }
+        } catch (e: Exception) {
+            // the connection may be closed by another thread at any point of the draining
+            ()
+        }
     }
 
     private func shutdown(shouldSleep!: Bool = true) {
         if (logger.enabled(LogLevel.TRACE)) {
             httpLogTrace(logger, "[HttpServer2#shutdown] Shutdown.")
         }
-        if (quit.load()) {
+        // the shutdown flow must run at most once: later calls (which may come from
+        // the write thread error loop, the read thread and the graceful closing path
+        // concurrently) are no-ops, since the close timer and the cleanup below are
+        // neither re-entrant nor idempotent regarding their cost
+        if (quit.load() || !shutdownStarted.compareAndSwap(false, true)) {
             return
         }
 
@@ -1165,10 +1452,15 @@ class HttpServer2 <: ProtocolService {
             Timer.once(Duration.second) {
                 =>
                     quit.store(true)
+                    // close the response queue together with the connection, so that the
+                    // write thread has time to write out the queued frames (e.g. GOAWAY):
+                    // closing the queue immediately would discard frames not yet received
+                    responseQueue.close()
                     conn.close()
             }
         } else {
             quit.store(true)
+            responseQueue.close()
             conn.close()
         }
 
@@ -1187,9 +1479,6 @@ class HttpServer2 <: ProtocolService {
         }
 
         clearSettingsTimer()
-        // unblock write thread and readBody in handler (a handle thread)
-        // notify user who is writing body data handle thread, close responseQueue will cause send frame fail
-        responseQueue.close()
         // unblock handle thread
         requestQueue.close()
     }
@@ -1201,5 +1490,39 @@ class HttpServer2 <: ProtocolService {
             return true
         }
         false
+    }
+}
+
+// Bounded record of stream ids: a ring buffer plus a hash set of the same ids, so that
+// lookup and eviction are O(1) and the memory usage is bounded by capacity. The caller
+// must ensure thread safety of the accesses.
+class BoundedIdRecord {
+    let capacity: Int64
+    let ids: HashSet<UInt32>
+    let ring: Array<UInt32>
+    var head = 0
+    var count = 0
+
+    init(capacity: Int64) {
+        this.capacity = capacity
+        this.ids = HashSet<UInt32>()
+        this.ring = Array<UInt32>(capacity, repeat: 0)
+    }
+
+    // record an id; when the record is full, the oldest id is evicted
+    func record(id: UInt32): Unit {
+        if (count == capacity) {
+            ids.remove(ring[head])
+            ring[head] = id
+            head = (head + 1) % capacity
+        } else {
+            ring[(head + count) % capacity] = id
+            count += 1
+        }
+        ids.add(id)
+    }
+
+    func contains(id: UInt32): Bool {
+        return ids.contains(id)
     }
 }
