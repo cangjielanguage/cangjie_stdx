@@ -504,10 +504,18 @@ public class TlsSocket <: TlsConnection & Equatable<TlsSocket> & Hashable {
                 }
                 if (let Some(hostname) <- cfg.serverName) {
                     if (!hostname.isEmpty()) {
-                        stream.setRequestedHostName(hostname)
+                        // RFC 6066 section 3: an SNI 'HostName' must be a DNS
+                        // name without a trailing dot and must not be an IP
+                        // literal, so only the sanitized name is requested.
+                        if (let Some(sniName) <- hostnameInSNI(hostname)) {
+                            stream.setRequestedHostName(sniName)
+                        }
                         match (cfg.verifyMode) {
                             case TrustAll => ()
-                            case _ => stream.setHostNameForVerify(hostname)
+                            // the same trailing-dot normalization as the SNI
+                            // name: 'example.com.' must match the SAN
+                            // 'example.com', see hostnameForVerify for details.
+                            case _ => stream.setHostNameForVerify(hostnameForVerify(hostname))
                         }
                     }
                 }

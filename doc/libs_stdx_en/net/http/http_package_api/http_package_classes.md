@@ -804,7 +804,7 @@ Return Value:
 public func tlsConfig(config: TlsConfig): ClientBuilder
 ```
 
-Function: Set the TLS layer configuration. By default, it is not configured. When serverName is not specified in the TLS client configuration, the client uses the host name from the request URL as the SNI and verifies the server certificate against it; the TLS handshake fails if the host name is empty.
+Function: Set the TLS layer configuration. By default, it is not configured. When serverName is not specified in the TLS client configuration, the client uses the host name from the request URL as the SNI and verifies the server certificate against it; according to RFC 6066 section 3, no SNI is sent when the URL host is an IP literal, and a host name with trailing dots has the dots stripped before being sent as the SNI; the TLS handshake fails if the host name is empty.
 
 Parameters:
 

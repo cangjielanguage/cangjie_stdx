@@ -57,6 +57,91 @@ func checkString(str: String, sourceProperty: String): Unit {
     }
 }
 
+/*
+ * Basic heuristic to check whether the host is an IP literal:
+ * any string containing ':' is treated as an IPv6 literal,
+ * a string consisting of digits and dots with at least one dot is treated as an IPv4 literal.
+ */
+func isIpLiteral(host: String): Bool {
+    if (host.isEmpty()) {
+        return false
+    }
+    if (let Some(_) <- host.indexOf(b':')) {
+        return true
+    }
+    var hasDot = false
+    for (c in host) {
+        if (c == b'.') {
+            hasDot = true
+            continue
+        }
+        if (!c.isAsciiNumber()) {
+            return false
+        }
+    }
+    return hasDot
+}
+
+/*
+ * Returns the name with all trailing dots stripped.
+ */
+func stripTrailingDots(name: String): String {
+    var result = name
+    while (!result.isEmpty() && result[result.size - 1] == b'.') {
+        result = result[..result.size - 1]
+    }
+    return result
+}
+
+/*
+ * Returns the host name suitable for the RFC 6066 section 3 SNI 'HostName'
+ * extension, or None if the name must not be sent as SNI:
+ * IP literals are not permitted in 'HostName' and a name consisting only
+ * of dots has no meaningful value. The name must be sent without a
+ * trailing dot, so trailing dots are stripped. Any other name is
+ * returned unchanged (including its case).
+ */
+func hostnameInSNI(name: String): ?String {
+    var host = name
+    // strip the brackets of an IPv6 literal
+    if (host.size >= 2 && host[0] == b'[' && host[host.size - 1] == b']') {
+        host = host[1..host.size - 1]
+    }
+    // strip the zone identifier of an IPv6 literal, e.g. 'fe80::1%eth0'
+    if (let Some(zoneIndex) <- host.lastIndexOf(b'%')) {
+        if (zoneIndex > 0) {
+            host = host[..zoneIndex]
+        }
+    }
+    if (isIpLiteral(host)) {
+        return None
+    }
+    let result = stripTrailingDots(name)
+    if (result.isEmpty()) {
+        return None
+    }
+    return Some(result)
+}
+
+/*
+ * Returns the host name used for the certificate hostname verification:
+ * trailing dots are stripped, mirroring the SNI normalization above.
+ * Go applies the same trailing-dot normalization on the verification
+ * side (crypto/x509 matchHostnames trims a trailing dot from both the
+ * pattern and the host), so 'example.com.' must match the SAN
+ * 'example.com' instead of failing the verification of a valid
+ * certificate. A name consisting only of dots has no meaningful
+ * normalized value and is returned as-is, so that the verification
+ * fails closed.
+ */
+func hostnameForVerify(name: String): String {
+    let result = stripTrailingDots(name)
+    if (result.isEmpty()) {
+        return name
+    }
+    return result
+}
+
 // try-with-resources having proper return type
 func tryWith<R, Ret>(resource: R, block: (R) -> Ret): Ret where R <: Resource {
     try {

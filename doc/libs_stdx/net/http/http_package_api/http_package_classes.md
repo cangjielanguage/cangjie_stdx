@@ -2061,7 +2061,7 @@ public func readTimeout(timeout: Duration): ClientBuilder
 public func tlsConfig(config: TlsConfig): ClientBuilder
 ```
 
-功能：设置 TLS 层配置，默认不对其进行设置。当 TLS 客户端配置未指定 serverName 时，客户端将使用请求 URL 中的主机名作为 SNI 并校验服务器证书；主机名为空时 TLS 握手失败。
+功能：设置 TLS 层配置，默认不对其进行设置。当 TLS 客户端配置未指定 serverName 时，客户端将使用请求 URL 中的主机名作为 SNI 并校验服务器证书；根据 RFC 6066 第 3 节，URL 主机名为 IP 字面量时不发送 SNI，带尾随点的主机名会先剥离尾随点再作为 SNI 发送；主机名为空时 TLS 握手失败。
 
 参数：
 
