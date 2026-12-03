@@ -9568,6 +9568,7 @@ read 函数返回一个 [WebSocketFrame](http_package_classes.md#class-websocket
 > **注意：**
 >
 > - 数据帧（Text，Binary）可以分段。用户需多次调用 read 读取所有分段帧（收到 fin == true 时表示消息完整），然后将各分段帧的 payload 按顺序拼接。Text 帧的 payload 为 UTF-8 编码，可调用 String.fromUtf8 转为字符串；Binary 帧的 payload 含义由应用定义，直接传给上层处理；
+> - 收到 Ping 帧时，用户需调用 writePongFrame 以相同 payload 回应 Pong 帧，RFC 6455 5.5.2 要求端点必须回应 Ping，未回应可能导致对端心跳超时断开连接；
 > - 控制帧（Close，Ping，Pong）不可分段；
 > - 控制帧本身不可分段，但其可以穿插在分段的数据帧之间。分段的数据帧之间不可出现其他数据帧，如果用户收到穿插的分段数据帧，则需要当作错误处理；
 > - 客户端收到 masked 帧，服务器收到 unmasked 帧，断开底层连接并抛出异常；

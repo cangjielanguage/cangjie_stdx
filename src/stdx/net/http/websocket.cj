@@ -591,9 +591,24 @@ public class WebSocket {
      * RFC 6455 7.1.7.
      */
     private func failTheWebSocketConnection(status: UInt16, message: String) {
-        // send a Close frame and close connection
-        writeCloseFrame(status: status)
-        closeConn()
+        try {
+            // send a Close frame and close connection
+            writeCloseFrame(status: status)
+            // draining the receive buffer before closing is required: closing
+            // a TCP connection with unread data pending makes the kernel send
+            // a RST, which discards the Close frame written above, so the peer
+            // would never read it.
+            // RFC 6455 7.1.1.
+            // the drain is best-effort: whatever happens while draining, the
+            // connection teardown below must not be skipped.
+            try {
+                conn.drainForClose()
+            } catch (_: Exception) {
+                ()
+            }
+        } finally {
+            closeConn()
+        }
         // throw WebSocketException
         throw WebSocketException("WebSocket connection failed: ${message}.")
     }
