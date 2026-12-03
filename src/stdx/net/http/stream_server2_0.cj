@@ -411,14 +411,22 @@ class Stream {
             }
             throw e
         }
-        cleanDataQueue()
-        if (!engine.connect || !ctx.upgraded) {
-            engine.writeResponse(ctx) // throw HttpException/IllegalArgumentException, if response invalid
-        } else {
-            // if upgraded, user should call close in handler, who will send an empty DATA with streamEnd set.
-            // An extra close is called to ensure the stream is close
-            engine.close()
+        if (engine.connect && engine.connectUpgraded) {
+            // The stream has been hijacked by the upgraded protocol (e.g. WebSocket
+            // bootstrapped via extended CONNECT, RFC 8441 sec.5: the stream is used
+            // "as if it were the TCP connection" and must stay OPEN for the session).
+            // Its lifetime is owned by the session (closed via HttpEngineConn2.close
+            // when the user calls WebSocket.closeConn), mirroring the HTTP/1.1 server,
+            // which only quits the request loop and leaves the connection to the session.
+            // Per-request timers must be cancelled here: the extended CONNECT request
+            // never completes with END_STREAM and WebSocket data frames never carry
+            // streamEnd, so a finite readTimeout/writeTimeout would otherwise kill
+            // the live session.
+            cancelAllTimers()
+            return
         }
+        cleanDataQueue()
+        engine.writeResponse(ctx) // throw HttpException/IllegalArgumentException, if response invalid
     }
 
     func cleanDataQueue() {
@@ -619,6 +627,12 @@ class HttpEngineConn2 <: HttpEngineConn & InputStream {
     // websocket
     var upgrade: ?String = None
     var connect = false
+    // whether the upgrade on this extended CONNECT stream succeeded (WebSocket over
+    // HTTP/2, or the raw upgrade of HttpContext). Distinct from ctx.upgraded, which
+    // is also set on the failure path of WebSocket responseAndThrows to mark that
+    // an error response has already been flushed and suppress further writing.
+    // Only a successful upgrade hijacks the stream in Stream#handle.
+    var connectUpgraded = false
     // whether response with streamEnd has been sent on stream
     var responded = false
     // in case trailer processed before headers, forbidden fields will still
@@ -650,6 +664,10 @@ class HttpEngineConn2 <: HttpEngineConn & InputStream {
         this.requestAuthority = ""
         this.upgrade = None
         this.connect = false
+        // clear the upgrade-success mark as well: the pooled stream/engine is reused
+        // by later requests on the same connection, and a stale mark would make a
+        // plain CONNECT reuse skip writeResponse in Stream#handle
+        this.connectUpgraded = false
         this.responded = false
         this.headerSyncCounter = SyncCounter(1)
     }
@@ -1027,6 +1045,9 @@ class HttpEngineConn2 <: HttpEngineConn & InputStream {
         }
         ctx.responseBuilder.headers.del("content-length")
         writeHeader(status, ctx.responseBuilder.headers, streamEnd: false)
+        // the tunnel has been established successfully: the stream is hijacked by
+        // the upgraded protocol and must stay alive after the handler returns
+        connectUpgraded = true
     }
 
     private func writeBody(body: InputStream, streamEnd!: Bool): Unit {
@@ -1236,6 +1257,10 @@ class HttpEngineConn2 <: HttpEngineConn & InputStream {
         if (quit.load()) {
             return
         }
+        // drain unread DATA and restore connection-level flow-control credit, so
+        // that closing an upgraded session with unread data cannot starve other
+        // streams on the same connection
+        stream.cleanDataQueue()
         responseQueue.send(ConnectRstStreamFrame(RstStreamFrame(stream.streamId, NoError.code)), MESSAGE_PRIORITY)
         quit.store(true)
     }

@@ -2820,7 +2820,7 @@ Type: Duration
 public prop readTimeout: Duration
 ```
 
-Functionality: Gets the server-set timeout for reading the entire request. It is recommended to configure this explicitly in production. If left unlimited by default, slow requests may hold server connections and resources for a long time, increasing the risk of slow-request attacks.
+Functionality: Gets the server-set timeout for reading the entire request. It is recommended to configure this explicitly in production. If left unlimited by default, slow requests may hold server connections and resources for a long time, increasing the risk of slow-request attacks. For a successfully upgraded stream (WebSocket upgrade or CONNECT tunnel), this request-level timeout is cancelled once the upgrade succeeds and no longer constrains the subsequent session; applications requiring a bounded session lifetime should manage session-level timeouts on their own and close the session explicitly.
 
 Type: Duration
 
@@ -2850,7 +2850,7 @@ Type: [TransportConfig](http_package_structs.md#struct-transportconfig)
 public prop writeTimeout: Duration
 ```
 
-Function: Get the server's configured write response timeout duration. It is recommended to configure this explicitly in production. If left unlimited by default, slow reads or writes may hold server connections and resources for a long time, increasing the risk of slow-connection attacks.
+Function: Get the server's configured write response timeout duration. It is recommended to configure this explicitly in production. If left unlimited by default, slow reads or writes may hold server connections and resources for a long time, increasing the risk of slow-connection attacks. For a successfully upgraded stream (WebSocket upgrade or CONNECT tunnel), this request-level timeout is cancelled once the upgrade succeeds and no longer constrains the subsequent session; applications requiring a bounded session lifetime should manage session-level timeouts on their own and close the session explicitly.
 
 Type: Duration
 

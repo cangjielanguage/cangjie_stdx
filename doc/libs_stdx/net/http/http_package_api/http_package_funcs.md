@@ -121,6 +121,7 @@ public func upgrade(ctx: HttpContext): StreamingSocket
 
 > - 调用该函数时，将首先根据 ctx.responseBuilder 发送响应，仅发送状态码和响应头。
 > - 调用该函数时，将把 ctx.request.body 置空，后续无法通过 body.read(...) 读数据，未读完的 body 数据将留存在返回的 StreamingSocket 中。
+> - 对于 HTTP/2 的 CONNECT 流，升级成功后流由返回的 StreamingSocket 持有：handler 返回后流保持打开、可在 handler 之外继续读写，会话结束需显式调用 StreamingSocket.close() 收尾（未显式关闭时随连接关闭回收）；HTTP/1.1 下升级后的连接同样交由 StreamingSocket 持有。
 
 参数：
 
