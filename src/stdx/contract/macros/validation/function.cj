@@ -24,9 +24,11 @@ import std.collection.{ArrayList, HashSet, contains, isEmpty}
  *
  * @param contract The parsed function contract to validate.
  * @param owner The function declaration carrying the contract.
+ * @param hasBody Whether the declaration has a body to inspect for local declarations.
  * @return true when the contract is valid, false otherwise (diagnostics are reported).
  */
-public func validateFunctionContract(contract: FunctionContract, owner: FuncDecl): Bool {
+public func validateFunctionContract(contract: FunctionContract, owner: FuncDecl,
+    hasBody!: Bool = true): Bool {
     let diagnostics = ArrayList<Diagnostic>()
     let parameters = ArrayList<String>()
     let variableNames = HashSet<String>()
@@ -41,9 +43,11 @@ public func validateFunctionContract(contract: FunctionContract, owner: FuncDecl
     // indices, ...) are declared at the top level of the rewritten body, so user locals in that
     // same scope must not use the reserved prefix. Nested blocks live in narrower scopes and
     // cannot collide with the injected bindings.
-    for (node in owner.block.nodes) {
-        if (let variable: VarDecl <- node) {
-            validateLocalDeclaration(variable)
+    if (hasBody) {
+        for (node in owner.block.nodes) {
+            if (let variable: VarDecl <- node) {
+                validateLocalDeclaration(variable)
+            }
         }
     }
 
@@ -73,7 +77,8 @@ public func validateFunctionContract(contract: FunctionContract, owner: FuncDecl
         }
     }
     collectContractNames(contract.clauses, diagnostics)
-    validateVariableNames(contract.clauses, parameters, blockTokensOrEmpty({=> owner.block}), diagnostics)
+    validateVariableNames(contract.clauses, parameters,
+        if (hasBody) { blockTokensOrEmpty({=> owner.block}) } else { Tokens() }, diagnostics)
     for (diagnostic in diagnostics) {
         diagnostic.show()
     }
@@ -276,10 +281,9 @@ func scanDestructuringSpan(tokens: Tokens, span: (Int64, Int64), names: HashSet<
     result: ShadowingScanResult): Unit {
     var cursor = span[0]
     while (cursor <= span[1]) {
-        let current = tokens[cursor]
-        if (!result.recorded.contains(cursor) && current.kind == IDENTIFIER &&
-            names.contains(current.value)) {
-            recordShadowingName(current, cursor, names, result)
+        if (!result.recorded.contains(cursor) && tokens[cursor].kind == IDENTIFIER &&
+            names.contains(tokens[cursor].value)) {
+            recordShadowingName(tokens[cursor], cursor, names, result)
         }
         cursor += 1
     }
@@ -306,14 +310,14 @@ internal class ContractNames {
             case FunctionClause.Ensures(c) => recordContractName(c.name, ensures, diagnostics)
             case FunctionClause.Throws(c) => recordContractName(c.name, throws, diagnostics)
             case FunctionClause.Inherit(c) =>
-                let target = match (c.kind) {
-                    case InheritClauseKind.Requires => requires
-                    case InheritClauseKind.Ensures => ensures
-                    case InheritClauseKind.Throws => throws
-                    case InheritClauseKind.Variable => variables
-                }
                 match (c.target) {
                     case TypeInheritTarget.ByRename(_, newName, _) =>
+                        let target = match (c.kind) {
+                            case InheritClauseKind.Requires => requires
+                            case InheritClauseKind.Ensures => ensures
+                            case InheritClauseKind.Throws => throws
+                            case InheritClauseKind.Variable => variables
+                        }
                         recordContractName(Some(newName), target, diagnostics)
                     case _ => ()
                 }

@@ -13,10 +13,10 @@
 - 函数契约要求被标注的函数是普通函数，不能是 `const` 函数；
 - 函数契约不支持 `async` / `reaasync` 函数，声明时宏展开报编译错误：`contract is not supported on async/reasync functions; annotate a synchronous helper instead.`；
 - 属性契约可以独立声明，不要求位于类型契约内部；
-- 需要使用契约继承（`inherits`）的成员函数或成员属性必须位于类型契约内部，否则宏展开时报编译错误：成员函数报 `inherited function contracts require an enclosing type contract`，成员属性报 `inherited property contracts require an enclosing type contract`；
+- 成员函数可独立使用契约继承（`inherits`），不要求外围类型带类型级 @Contract：宏按 `<父类型>.<名称>` 解析父契约并就地展开，父元数据不可用（同包父类型未先展开、跨包缺少 `.cmeta`）时报编译错误。独立展开没有外围类型生成物：(1) 若父成员契约已被类型级 @Contract 物化（多级继承），报编译错误，需改用类型级 @Contract；(2) 宏无法区分顶层函数与成员函数，请仅在成员函数上使用 `inherits`；(3) 无法诊断 `variable`、命名 `ensures` 返回值与外围成员同名，请避开这类名称。成员属性的 `inherits` 仍须位于类型契约内，否则报错：`inherited property contracts require an enclosing type contract`；
 - 属性契约的 `set` 子句只能用于 `mut prop`；
 - 构造函数契约不支持 `ensures r: <expr>` 返回值绑定（构造函数没有返回值），宏展开报编译错误；
-- 无访问器体的抽象属性（接口成员、抽象类成员）不能直接标注 @Contract，须把契约声明在所在类型的类型契约内；带访问器体的属性可独立标注 @Contract，宏对无体属性报编译错误；
+- 接口或抽象类中的无体成员函数可直接标注 @Contract：宏校验子句后保留声明原样。若外围类型无类型级 @Contract，则不登记元数据，`requires`/`ensures`/`variable`/`throws` 不会在任何实现上生效（声明 ≠ 强制），宏对此告警；含 `inherits` 时仍解析目标并报告不可用等诊断，但不生成代码。无访问器体的抽象属性仍不能直接标注，须在类型契约内声明；带访问器体的属性可独立标注，无体属性报编译错误；
 - `ensures r: <expr>` 中的返回值标识符 `r` 与参数名或所在函数名同名时，宏展开时报编译错误；在类型成员函数或属性契约中，`r` 与所在类型的成员名（成员函数、属性、成员变量及类级辅助变量）同名时，同样报编译错误；
 - `r` 与全局变量同名时不报错，但后置条件表达式中 `r` 会绑定到返回值，而非同名的全局变量；
 - `match` 的 `case` 模式按词法收集绑定标识符：or-pattern（`case a | b =>`、`case (a | b) =>`）中的所有标识符，以及无载荷枚举构造器（`case Red =>`）的构造器名，都会被视为绑定；契约辅助变量与这些名字同名时可能产生多余的冲突报告，建议重命名规避；
