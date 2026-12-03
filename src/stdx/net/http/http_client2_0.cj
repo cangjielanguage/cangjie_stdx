@@ -774,11 +774,15 @@ class HttpClientEngine2 {
             throw HttpException("Connection closed.") // client should start a new connection
         }
         // throw to user thread, doesn't affect existing thread
-        if (activeClientStreamNum.fetchAdd(1) > remoteSettings[SettingsMaxConcurrentStreams.code]) {
+        // remote limit N means at most N concurrent client streams (RFC 9113 5.1.2: MUST NOT exceed
+        // the peer's limit), so the stream is denied when active count has already reached N
+        // read the limit once so the check and the message report the same value
+        let maxConcurrentStreams = remoteSettings[SettingsMaxConcurrentStreams.code]
+        if (activeClientStreamNum.fetchAdd(1) >= maxConcurrentStreams) {
             activeClientStreamNum.fetchSub(1)
             // try to block follow requests instead of throw exception
             throw HttpException(
-                "Active streams count '${remoteSettings[SettingsMaxConcurrentStreams.code]}' reaches limit."
+                "Active streams count '${maxConcurrentStreams}' reaches limit."
             )
         }
 
