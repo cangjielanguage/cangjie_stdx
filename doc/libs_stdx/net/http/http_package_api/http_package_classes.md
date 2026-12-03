@@ -1840,7 +1840,7 @@ public func httpProxy(addr: String): ClientBuilder
 public func httpsProxy(addr: String): ClientBuilder
 ```
 
-功能：设置客户端 https 代理，仅对目标 URL 为 `https` 协议的请求（含基于 TLS 的 HTTP/2）生效；[httpProxy](#func-httpproxystring) 未配置时，`http` 协议的目标将直连、不会回退使用该代理。默认使用系统环境变量 https_proxy 的值。
+功能：设置客户端 https 代理，仅对目标 URL 为 `https` 协议的请求（含基于 TLS 的 HTTP/2）生效；[httpProxy](#func-httpproxystring) 未配置时，`http` 协议的目标将直连、不会回退使用该代理。默认使用系统环境变量 https_proxy 的值。经该代理访问 https 目标时，若代理对 CONNECT 隧道请求返回非 2xx 状态码，抛出的 HttpException 携带代理响应的状态码、原因短语及 Proxy-Authenticate 响应头（如存在）。
 
 参数：
 
