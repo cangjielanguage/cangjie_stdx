@@ -17,8 +17,7 @@ import std.collection.{ArrayList, isEmpty}
  *
  * Checks that `set` clauses appear only on a `mut prop`, that clause names are unique
  * within the getter and the setter namespaces (which are distinct), and that contract
- * `variable` names are not shadowed by the accessor's parameter or by local declarations
- * in the accessor body.
+ * `variable` names do not collide with the accessor's parameter.
  *
  * @param contract The parsed property contract to validate.
  * @param owner The property declaration carrying the contract.
@@ -42,20 +41,20 @@ public func validatePropertyContract(contract: PropContract, owner: PropDecl): B
     let getterNames = ContractNames()
     let setterNames = ContractNames()
     for (clause in contract.clauses) {
-        let names = match (clause.kind) {
-            case PropKind.Getter => getterNames
-            case PropKind.Setter => setterNames
-        }
         for (body in clause.clauses) {
+            let names = match (clause.kind) {
+                case PropKind.Getter => getterNames
+                case PropKind.Setter => setterNames
+            }
             names.record(body, diagnostics)
         }
     }
-    // Contract `variable` clauses are rewritten by name inside the accessor bodies: a
-    // setter parameter or a local declaration with the same name would silently capture
-    // the auxiliary storage and check the wrong value. Functions go through
-    // `validateVariableNames`; property contracts must not skip that check. The setter
-    // parameter itself counts as a shadowing declaration, which also covers `variable
-    // value` after the alias was rewritten to the real parameter name by the parser.
+    // Contract `variable` clauses are rewritten by name inside contract code: a setter
+    // parameter with the same name would silently capture the auxiliary storage and check
+    // the wrong value. Functions go through `validateVariableNames`; property contracts
+    // must not skip that check. The setter parameter itself counts as a collision, which
+    // also covers `variable value` after the alias was rewritten to the real parameter
+    // name by the parser.
     let getterClauses = ArrayList<FunctionClause>()
     let setterClauses = ArrayList<FunctionClause>()
     for (clause in contract.clauses) {
@@ -65,10 +64,10 @@ public func validatePropertyContract(contract: PropContract, owner: PropDecl): B
         }
     }
     let getterParameters = ArrayList<String>()
-    validatePropertyVariableNames(getterClauses, getterParameters, {=> owner.getter}, diagnostics)
+    validatePropertyVariableNames(getterClauses, getterParameters, diagnostics)
     let setterParameters = ArrayList<String>()
     setterParameters.add(setterBindingName(owner))
-    validatePropertyVariableNames(setterClauses, setterParameters, {=> owner.setter}, diagnostics)
+    validatePropertyVariableNames(setterClauses, setterParameters, diagnostics)
     for (diagnostic in diagnostics) {
         diagnostic.show()
     }
@@ -76,7 +75,7 @@ public func validatePropertyContract(contract: PropContract, owner: PropDecl): B
 }
 
 func validatePropertyVariableNames(clauses: ArrayList<FunctionClause>, parameters: ArrayList<String>,
-    accessor: () -> FuncDecl, diagnostics: ArrayList<Diagnostic>): Unit {
+    diagnostics: ArrayList<Diagnostic>): Unit {
     var hasVariable = false
     for (clause in clauses) {
         if (let Variable(_) <- clause) {
@@ -87,12 +86,7 @@ func validatePropertyVariableNames(clauses: ArrayList<FunctionClause>, parameter
     if (!hasVariable) {
         return
     }
-    let target = try {
-        accessor()
-    } catch (_: ASTException) {
-        return
-    }
-    validateVariableNames(clauses, parameters, blockTokensOrEmpty({=> target.block}), diagnostics)
+    validateVariableNames(clauses, parameters, diagnostics)
 }
 
 /// Real name of the setter's value parameter, or the canonical `value` alias when the

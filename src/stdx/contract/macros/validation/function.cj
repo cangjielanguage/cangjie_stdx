@@ -9,8 +9,7 @@
 package stdx.contract.macros.validation
 
 import stdx.contract.macros.syntax.{Diagnostic, FunctionClause, FunctionContract, IdentifierSyntax, InheritClauseKind, TypeInheritTarget}
-import stdx.contract.macros.tokens.{destructuringGroupSpans, isValue, lambdaAndCaseBindingTokens}
-import std.ast.{DiagReportLevel, FuncDecl, Token, Tokens, VarDecl, VarPattern, diagReport}
+import std.ast.{DiagReportLevel, FuncDecl, Tokens, VarDecl, VarPattern, diagReport}
 import std.collection.{ArrayList, HashSet, contains, isEmpty}
 
 /**
@@ -19,8 +18,8 @@ import std.collection.{ArrayList, HashSet, contains, isEmpty}
  * Checks that parameters, the callable name, and top-level local declarations avoid the
  * reserved `_contract_` and `_abs_` prefixes, that `ensures` return names do not collide
  * with the callable name, a parameter, or a contract `variable`, that clause names are
- * unique within their clause kind, and that contract `variable` names are not shadowed
- * by parameters or by local declarations in the body.
+ * unique within their clause kind, and that contract `variable` names do not collide with
+ * parameters.
  *
  * @param contract The parsed function contract to validate.
  * @param owner The function declaration carrying the contract.
@@ -77,8 +76,7 @@ public func validateFunctionContract(contract: FunctionContract, owner: FuncDecl
         }
     }
     collectContractNames(contract.clauses, diagnostics)
-    validateVariableNames(contract.clauses, parameters,
-        if (hasBody) { blockTokensOrEmpty({=> owner.block}) } else { Tokens() }, diagnostics)
+    validateVariableNames(contract.clauses, parameters, diagnostics)
     for (diagnostic in diagnostics) {
         diagnostic.show()
     }
@@ -96,11 +94,12 @@ func validateLocalDeclaration(variable: VarDecl): Unit {
     }
 }
 
-/// A function-level `variable` is rewritten by name at token level, so a parameter or local
-/// declaration with the same name would silently capture the auxiliary storage instead.
-/// Report the ambiguity instead of miscompiling.
+/// A function-level `variable` is rewritten by name inside contract code, so a parameter
+/// with the same name would silently capture the auxiliary storage instead. Report the
+/// ambiguity instead of miscompiling. Local declarations no longer conflict: only the
+/// contract gate blocks are rewritten, and they cannot bind business-code locals.
 internal func validateVariableNames(clauses: ArrayList<FunctionClause>, parameters: ArrayList<String>,
-    bodyTokens: Tokens, diagnostics: ArrayList<Diagnostic>): Unit {
+    diagnostics: ArrayList<Diagnostic>): Unit {
     let names = HashSet<String>()
     for (clause in clauses) {
         if (let Variable(variable) <- clause) {
@@ -116,11 +115,6 @@ internal func validateVariableNames(clauses: ArrayList<FunctionClause>, paramete
                 Diagnostic("contract variable `${variable.name.name}` collides with the parameter of the same name",
                     "Contract", variable.name.tokens))
         }
-    }
-    for (token in shadowingLocalDeclarations(bodyTokens, names)) {
-        diagnostics.add(
-            Diagnostic("contract variable `${token.value}` is shadowed by a local declaration; rename one of them",
-                "Contract", Tokens(token)))
     }
 }
 
@@ -146,153 +140,6 @@ public func validateVariableMemberNames(clauses: ArrayList<FunctionClause>, memb
                 "the body rewrite cannot tell them apart, rename one of them",
                 "Contract")
         }
-    }
-}
-
-/// Tokens already reported together with their indexes, so a name recorded by one scan
-/// is not recorded again by a later one.
-class ShadowingScanResult {
-    let found = ArrayList<Token>()
-    let recorded = HashSet<Int64>()
-}
-
-/// Tokens declaring a name that matches a contract variable in `let`, `var`, `const`,
-/// `for` position, in a nested `func` name / parameter list; lambda parameter lists,
-/// `match` case patterns and `catch` bindings are covered by the shared binding collector.
-/// Those bindings shadow the auxiliary variable and a token rewrite would corrupt them.
-func shadowingLocalDeclarations(tokens: Tokens, names: HashSet<String>): ArrayList<Token> {
-    let result = ShadowingScanResult()
-    var index: Int64 = 0
-    while (index < tokens.size) {
-        index = scanShadowingAt(tokens, index, names, result)
-    }
-    for (binding in lambdaAndCaseBindingTokens(tokens, 0, tokens.size)) {
-        if (names.contains(binding.value)) {
-            result.found.add(binding)
-        }
-    }
-    // Destructuring groups: identifiers inside a `let`/`var`/`const` pattern
-    // (`let (a, (b, _)) = ...`) or a multiple-assignment target (`(a, b) = ...`)
-    // bind locals the same way and shadow the auxiliary variable. The `let` scan
-    // above already covers same-statement patterns (it stops at a depth-0 newline),
-    // so the `recorded` guard prevents duplicate diagnostics.
-    for (span in destructuringGroupSpans(tokens, 0, tokens.size)) {
-        scanDestructuringSpan(tokens, span, names, result)
-    }
-    result.found
-}
-
-/// Handle the token at `index` and return the next index to scan.
-func scanShadowingAt(tokens: Tokens, index: Int64, names: HashSet<String>, result: ShadowingScanResult): Int64 {
-    let token = tokens[index]
-    if (isValue(token, "let") || isValue(token, "var") || isValue(token, "for") ||
-        isValue(token, "const")) {
-        // `const func` declares a nested function, not a binding; the `func` branch
-        // below covers its name and parameter list.
-        if (isConstFuncAt(tokens, index)) {
-            return index + 1
-        }
-        scanBindingList(tokens, index, token, names, result)
-    } else if (isValue(token, "func")) {
-        scanFunctionDeclaration(tokens, index, names, result)
-    }
-    index + 1
-}
-
-/// True when the `const` at `index` is followed by `func`, i.e. declares a nested function.
-func isConstFuncAt(tokens: Tokens, index: Int64): Bool {
-    if (!isValue(tokens[index], "const")) {
-        return false
-    }
-    var cursor = index + 1
-    while (cursor < tokens.size && (tokens[cursor].kind == NL || tokens[cursor].kind == SEMI)) {
-        cursor += 1
-    }
-    cursor < tokens.size && isValue(tokens[cursor], "func")
-}
-
-/// Record identifiers of the binding list opened by `keyword` (at `index`).
-func scanBindingList(tokens: Tokens, index: Int64, keyword: Token, names: HashSet<String>,
-    result: ShadowingScanResult): Unit {
-    var cursor = index + 1
-    var depth: Int64 = 0
-    while (cursor < tokens.size) {
-        let current = tokens[cursor]
-        if (isBindingListEnd(keyword, current, depth)) {
-            break
-        }
-        match (current.kind) {
-            case LPAREN | LSQUARE => depth += 1
-            case RPAREN | RSQUARE =>
-                if (depth > 0) {
-                    depth -= 1
-                }
-            case IDENTIFIER => recordShadowingName(current, cursor, names, result)
-            case _ => ()
-        }
-        cursor += 1
-    }
-}
-
-/// Whether the binding list of `keyword` ends at `current` given the current `depth`.
-func isBindingListEnd(keyword: Token, current: Token, depth: Int64): Bool {
-    (isValue(keyword, "for") && isValue(current, "in")) ||
-        (depth == 0 && (current.kind == NL || current.kind == ASSIGN || current.kind == COLON ||
-        isValue(current, "<-")))
-}
-
-/// Record the name and parameter list declared by the `func` at `index`.
-func scanFunctionDeclaration(tokens: Tokens, index: Int64, names: HashSet<String>,
-    result: ShadowingScanResult): Unit {
-    var cursor = index + 1
-    // The first identifier after `func` is the declared function name.
-    if (cursor < tokens.size && tokens[cursor].kind == IDENTIFIER) {
-        recordShadowingName(tokens[cursor], cursor, names, result)
-        cursor += 1
-    }
-    // Identifiers inside the `LPAREN..RPAREN` parameter list are declared
-    // parameter names; the function body itself keeps being covered by the
-    // ordinary linear scan of this token stream.
-    var depth: Int64 = 0
-    var entered = false
-    while (cursor < tokens.size) {
-        let current = tokens[cursor]
-        if (current.kind == LPAREN) {
-            depth += 1
-            entered = true
-        } else if (current.kind == RPAREN) {
-            if (depth > 0) {
-                depth -= 1
-            }
-        } else if (depth > 0 && current.kind == IDENTIFIER && names.contains(current.value)) {
-            recordShadowingName(current, cursor, names, result)
-        } else if (!entered && (current.kind == NL || current.kind == LCURL)) {
-            break
-        }
-        cursor += 1
-        if (entered && depth == 0) {
-            break
-        }
-    }
-}
-
-/// Record the identifiers of one destructuring group that were not already recorded.
-func scanDestructuringSpan(tokens: Tokens, span: (Int64, Int64), names: HashSet<String>,
-    result: ShadowingScanResult): Unit {
-    var cursor = span[0]
-    while (cursor <= span[1]) {
-        if (!result.recorded.contains(cursor) && tokens[cursor].kind == IDENTIFIER &&
-            names.contains(tokens[cursor].value)) {
-            recordShadowingName(tokens[cursor], cursor, names, result)
-        }
-        cursor += 1
-    }
-}
-
-func recordShadowingName(token: Token, index: Int64, names: HashSet<String>, result: ShadowingScanResult): Unit {
-    if (names.contains(token.value)) {
-        result.found.add(token)
-        result.recorded.add(index)
     }
 }
 

@@ -34,7 +34,7 @@ public func validateTypeContract(contract: TypeContract, owner: Decl): Bool {
     let diagnostics = ArrayList<Diagnostic>()
     // `extend` type-level contracts may not declare or inherit variables/invariants, so
     // every such clause is intercepted here before resolution. `inherits from` itself is
-    // allowed: it pulls the interface's member contracts (spec §3.4.5).
+    // allowed: it pulls the interface's member contracts.
     if (!validateExtendTypeClauses(contract, owner, diagnostics)) {
         return false
     }
@@ -282,13 +282,13 @@ class GhostScanState {
     let scopeVariables: HashSet<String>
     let available: HashSet<String>
     let memberFunctions: HashSet<String>
-    let localSpans: ArrayList<(Int64, String)>
+    let localSpans: ArrayList<(Int64, Int64, String)>
     let outerShadow: HashSet<String>
     let reportedReads = HashSet<String>()
     let reportedCalls = HashSet<String>()
 
     init(scopeVariables: HashSet<String>, available: HashSet<String>, memberFunctions: HashSet<String>,
-        localSpans: ArrayList<(Int64, String)>, outerShadow: HashSet<String>) {
+        localSpans: ArrayList<(Int64, Int64, String)>, outerShadow: HashSet<String>) {
         this.scopeVariables = scopeVariables
         this.available = available
         this.memberFunctions = memberFunctions
@@ -450,8 +450,8 @@ func markGhostAssigned(tokens: Tokens, pending: HashSet<String>, assigned: HashS
     }
     // Strip the declaration body's own braces so depth 0 means "directly in the
     // body" no matter whether the token stream carries the outer pair.
-    let (begin, _) = bodyContentBounds(tokens)
     for (range in contractRanges(tokens)) {
+        let (begin, _) = bodyContentBounds(tokens)
         markAssignmentsInRange(tokens, begin, range, pending, assigned)
     }
 }
@@ -712,7 +712,7 @@ func hasModifier(modifiers: ArrayList<Modifier>, keyword: String): Bool {
 
 /// The eligibility gate `if (_contract_gateEnabled()) { ... }` emitted by
 /// `@ghost`, `@contractAssert`, and `@loopInvariant`; returns the brace indexes of each block.
-func ghostGateRanges(tokens: Tokens): ArrayList<(Int64, Int64)> {
+protected func ghostGateRanges(tokens: Tokens): ArrayList<(Int64, Int64)> {
     let ranges = ArrayList<(Int64, Int64)>()
     var index: Int64 = 0
     while (index < tokens.size) {
@@ -799,27 +799,35 @@ func matchingKind(tokens: Tokens, open: Int64, openKind: TokenKind, closeKind: T
 }
 
 func gateBlock(tokens: Tokens, start: Int64): ?(Int64, Int64) {
-    // Skip the `_contract_gateEnabled()` condition up to its block; paren balancing
-    // is all that matters here since the emitted condition is a single call.
-    var cursor = start + 1
-    var depth: Int64 = 0
-    while (cursor < tokens.size) {
-        let kind = tokens[cursor].kind
-        if (kind == LPAREN) {
-            depth += 1
-        } else if (kind == RPAREN) {
-            depth -= 1
-        } else if (depth <= 0 && kind == LCURL) {
-            break
-        } else if (depth <= 0 && kind == RCURL) {
-            return None
-        }
-        cursor += 1
-    }
-    if (cursor >= tokens.size) {
+    // Recognize only the exact gate emitted by the body macros:
+    // `if (_contract_gateEnabled()) { ... }`. The marker is exported publicly, so a bare
+    // occurrence in business code (e.g. `let e = _contract_gateEnabled(); if (e) { ... }`)
+    // must not turn the following block into contract code.
+    let conditionOpen = previousSignificant(tokens, start - 1)
+    if (conditionOpen < 0 || tokens[conditionOpen].kind != LPAREN) {
         return None
     }
-    let open = cursor
+    let ifIndex = previousSignificant(tokens, conditionOpen - 1)
+    if (ifIndex < 0 || !isValue(tokens[ifIndex], "if")) {
+        return None
+    }
+    let callOpen = skipSeparators(tokens, start + 1)
+    if (callOpen >= tokens.size || tokens[callOpen].kind != LPAREN) {
+        return None
+    }
+    let callClose = skipSeparators(tokens, callOpen + 1)
+    if (callClose >= tokens.size || tokens[callClose].kind != RPAREN) {
+        return None
+    }
+    let conditionClose = skipSeparators(tokens, callClose + 1)
+    if (conditionClose >= tokens.size || tokens[conditionClose].kind != RPAREN) {
+        return None
+    }
+    let open = skipSeparators(tokens, conditionClose + 1)
+    if (open >= tokens.size || tokens[open].kind != LCURL) {
+        return None
+    }
+    var cursor = open
     var level: Int64 = 0
     while (cursor < tokens.size) {
         match (tokens[cursor].kind) {
@@ -834,6 +842,15 @@ func gateBlock(tokens: Tokens, start: Int64): ?(Int64, Int64) {
         cursor += 1
     }
     None
+}
+
+/// Index of the closest preceding token that is neither a newline nor a semicolon.
+func previousSignificant(tokens: Tokens, start: Int64): Int64 {
+    var cursor = start
+    while (cursor >= 0 && (tokens[cursor].kind == NL || tokens[cursor].kind == SEMI)) {
+        cursor -= 1
+    }
+    cursor
 }
 
 func insideRanges(index: Int64, ranges: ArrayList<(Int64, Int64)>): Bool {
@@ -927,31 +944,38 @@ func nextKind(tokens: Tokens, index: Int64, limit: Int64): TokenKind {
 
 /// Names introduced by `let`/`var`/`const`/`for` bindings in `tokens[start..end]`, plus
 /// lambda parameters, `match` case bindings and `catch` bindings; a local with the same
-/// name shadows the auxiliary variable instead of accessing it. Each declaration is
-/// recorded with its token position so shadowing can be applied from the declaration
-/// point onwards instead of across the whole block.
-func declaredLocalNameSpans(tokens: Tokens, start: Int64, end: Int64): ArrayList<(Int64, String)> {
-    let spans = ArrayList<(Int64, String)>()
+/// name shadows the auxiliary variable instead of accessing it.
+///
+/// Each binding is recorded as `(declarationIndex, endExclusive, name)`. `endExclusive`
+/// is the first token index at which the binding is out of scope: the end of the
+/// enclosing lexical block for `let`/`var`/`const`, the loop body for a `for` binding,
+/// the arm for a `match` case binding and the `catch` body for a `catch` binding.
+/// Consumers must test `declarationIndex <= position < endExclusive`, so a local declared
+/// in an inner block stops shadowing once that block closes instead of leaking to the
+/// rest of the enclosing block.
+protected func declaredLocalNameSpans(tokens: Tokens, start: Int64,
+    end: Int64): ArrayList<(Int64, Int64, String)> {
+    let spans = ArrayList<(Int64, Int64, String)>()
     var index = start
     while (index < end) {
         index = scanLocalBindingAt(tokens, index, end, spans)
     }
     for (span in lambdaAndCaseBindingSpans(tokens, start, end)) {
-        spans.add((span[0], span[1].value))
+        spans.add((span[0], lexicalScopeEnd(tokens, span[0], end), span[1].value))
     }
     // Destructuring groups (`let (a, (b, _)) = ...`, `(a, b) = ...`) bind locals by
     // name; the identifiers inside them shadow the auxiliary variable. The keyword
     // scan above already records same-statement patterns, so duplicate spans are fine:
     // consumers either deduplicate by name or only test membership.
     for (span in destructuringGroupSpans(tokens, start, end)) {
-        addDestructuringNameSpans(tokens, span, spans)
+        addDestructuringNameSpans(tokens, span, end, spans)
     }
     spans
 }
 
 /// Record the binding names declared at `index` and return the next index to scan.
 func scanLocalBindingAt(tokens: Tokens, index: Int64, end: Int64,
-    spans: ArrayList<(Int64, String)>): Int64 {
+    spans: ArrayList<(Int64, Int64, String)>): Int64 {
     let token = tokens[index]
     if (isValue(token, "let") || isValue(token, "var") || isValue(token, "for") ||
         isValue(token, "const")) {
@@ -978,7 +1002,7 @@ func isLocalConstFuncAt(tokens: Tokens, index: Int64, end: Int64): Bool {
 
 /// Record every identifier of the binding list opened by `keyword`.
 func collectBindingNameSpans(tokens: Tokens, index: Int64, keyword: Token, end: Int64,
-    spans: ArrayList<(Int64, String)>): Unit {
+    spans: ArrayList<(Int64, Int64, String)>): Unit {
     var cursor = index + 1
     var depth: Int64 = 0
     while (cursor < end) {
@@ -987,7 +1011,7 @@ func collectBindingNameSpans(tokens: Tokens, index: Int64, keyword: Token, end: 
             break
         }
         if (current.kind == IDENTIFIER) {
-            spans.add((cursor, current.value))
+            spans.add((cursor, bindingDeclarationEnd(tokens, index, keyword, end), current.value))
         }
         match (current.kind) {
             case LPAREN | LSQUARE => depth += 1
@@ -1001,29 +1025,199 @@ func collectBindingNameSpans(tokens: Tokens, index: Int64, keyword: Token, end: 
     }
 }
 
+/// End of the lexical extent of the binding introduced by the keyword at `keywordPos`:
+/// the enclosing block end, or the loop body end for a `for` binding.
+func bindingDeclarationEnd(tokens: Tokens, keywordPos: Int64, keyword: Token, end: Int64): Int64 {
+    if (isValue(keyword, "for")) {
+        return constructBodyEnd(tokens, keywordPos, end)
+    }
+    enclosingScopeEnd(tokens, keywordPos, end)
+}
+
+/// End of the lexical extent of a binding introduced by a lambda parameter list, a
+/// `match` case pattern or a `catch` clause: the lambda body, the case arm or the
+/// `catch` body, falling back to the enclosing block when the construct has no braces.
+func lexicalScopeEnd(tokens: Tokens, pos: Int64, end: Int64): Int64 {
+    let open = enclosingBraceOpen(tokens, pos, 0)
+    let blockEnd = if (open < 0) { end } else { matchingBraceClose(tokens, open, end) + 1 }
+    var depth: Int64 = 0
+    var cursor = pos - 1
+    while (cursor > open) {
+        let kind = tokens[cursor].kind
+        if (kind == RCURL) {
+            depth += 1
+        } else if (kind == LCURL) {
+            if (depth > 0) {
+                depth -= 1
+            }
+        } else if (depth == 0 && (kind == CASE || isValue(tokens[cursor], "case"))) {
+            return caseArmEnd(tokens, pos, blockEnd, end)
+        } else if (depth == 0 && (kind == CATCH || isValue(tokens[cursor], "catch"))) {
+            return constructBodyEnd(tokens, cursor, end)
+        }
+        cursor -= 1
+    }
+    blockEnd
+}
+
+/// End of the block enclosing `pos`: the matching `}` (exclusive) of the nearest
+/// unmatched `{`, or `end` when `pos` is not inside a block.
+func enclosingScopeEnd(tokens: Tokens, pos: Int64, end: Int64): Int64 {
+    let open = enclosingBraceOpen(tokens, pos, 0)
+    if (open < 0) {
+        return end
+    }
+    matchingBraceClose(tokens, open, end) + 1
+}
+
+/// Index of the `{` of the innermost block enclosing `pos`, scanning back to `start`;
+/// `-1` when `pos` is not inside a block.
+func enclosingBraceOpen(tokens: Tokens, pos: Int64, start: Int64): Int64 {
+    var depth: Int64 = 0
+    var cursor = pos - 1
+    while (cursor >= start) {
+        match (tokens[cursor].kind) {
+            case RCURL => depth += 1
+            case LCURL =>
+                if (depth == 0) {
+                    return cursor
+                }
+                depth -= 1
+            case _ => ()
+        }
+        cursor -= 1
+    }
+    -1
+}
+
+/// Index of the `}` matching the `{` at `open`, bounded by `end`; `end - 1` when the
+/// group stays unbalanced before `end`.
+func matchingBraceClose(tokens: Tokens, open: Int64, end: Int64): Int64 {
+    var depth: Int64 = 0
+    var cursor = open
+    while (cursor < end) {
+        match (tokens[cursor].kind) {
+            case LCURL => depth += 1
+            case RCURL =>
+                depth -= 1
+                if (depth == 0) {
+                    return cursor
+                }
+            case _ => ()
+        }
+        cursor += 1
+    }
+    end - 1
+}
+
+/// Token index just past the braced body that follows the construct keyword at
+/// `keywordPos` (`for` loop body, `catch` body); `end` when the body is not a block.
+func constructBodyEnd(tokens: Tokens, keywordPos: Int64, end: Int64): Int64 {
+    var depth: Int64 = 0
+    var cursor = keywordPos + 1
+    while (cursor < end) {
+        match (tokens[cursor].kind) {
+            case LPAREN | LSQUARE => depth += 1
+            case RPAREN | RSQUARE =>
+                if (depth > 0) {
+                    depth -= 1
+                }
+            case LCURL =>
+                if (depth == 0) {
+                    return matchingBraceClose(tokens, cursor, end) + 1
+                }
+                depth += 1
+            case RCURL =>
+                if (depth > 0) {
+                    depth -= 1
+                }
+            case _ => ()
+        }
+        cursor += 1
+    }
+    end
+}
+
+/// End of the `match` arm whose binding is at `pos`: just past the braced arm body, or
+/// at the next `case` / the enclosing `}` when the arm has no braces.
+func caseArmEnd(tokens: Tokens, pos: Int64, blockEnd: Int64, end: Int64): Int64 {
+    let arrow = patternArrowEnd(tokens, pos, end)
+    if (arrow < 0) {
+        return blockEnd
+    }
+    let bodyStart = skipNewlinesAndSemis(tokens, arrow + 1, end)
+    if (bodyStart < end && tokens[bodyStart].kind == LCURL) {
+        return matchingBraceClose(tokens, bodyStart, end) + 1
+    }
+    var depth: Int64 = 0
+    var cursor = bodyStart
+    while (cursor < end) {
+        let kind = tokens[cursor].kind
+        if (kind == LPAREN || kind == LSQUARE || kind == LCURL) {
+            depth += 1
+        } else if (kind == RPAREN || kind == RSQUARE || kind == RCURL) {
+            if (depth == 0) {
+                return cursor
+            }
+            depth -= 1
+        } else if (depth == 0 && (kind == CASE || isValue(tokens[cursor], "case"))) {
+            return cursor
+        }
+        cursor += 1
+    }
+    blockEnd
+}
+
+/// Index of the `=>` that ends the pattern containing `pos`, or `-1` when the pattern
+/// runs into a block boundary first. The scan starts inside the pattern, so an unmatched
+/// closer (the `)` closing `Some(x)`) is ignored instead of ending the scan.
+func patternArrowEnd(tokens: Tokens, pos: Int64, end: Int64): Int64 {
+    var depth: Int64 = 0
+    var cursor = pos
+    while (cursor < end) {
+        let kind = tokens[cursor].kind
+        if (depth == 0 && kind == DOUBLE_ARROW) {
+            return cursor
+        }
+        if (kind == LPAREN || kind == LSQUARE) {
+            depth += 1
+        } else if (kind == RPAREN || kind == RSQUARE) {
+            if (depth > 0) {
+                depth -= 1
+            }
+        } else if (kind == LCURL || kind == RCURL) {
+            return -1
+        }
+        cursor += 1
+    }
+    -1
+}
+
 func isBindingSpanEnd(keyword: Token, current: Token, depth: Int64): Bool {
     (isValue(keyword, "for") && isValue(current, "in")) ||
         (depth == 0 && (current.kind == NL || current.kind == ASSIGN || current.kind == COLON ||
         isValue(current, "<-")))
 }
 
-/// Record the identifiers of one destructuring group.
-func addDestructuringNameSpans(tokens: Tokens, span: (Int64, Int64),
-    spans: ArrayList<(Int64, String)>): Unit {
+/// Record the identifiers of one destructuring group; the group is a declaration or an
+/// assignment inside a block, so its names are scoped to the enclosing block.
+func addDestructuringNameSpans(tokens: Tokens, span: (Int64, Int64), end: Int64,
+    spans: ArrayList<(Int64, Int64, String)>): Unit {
     var cursor = span[0]
     while (cursor <= span[1]) {
         if (tokens[cursor].kind == IDENTIFIER) {
-            spans.add((cursor, tokens[cursor].value))
+            spans.add((cursor, enclosingScopeEnd(tokens, span[0], end), tokens[cursor].value))
         }
         cursor += 1
     }
 }
 
-/// Whether `name` is shadowed at token position `index` by a local declared at or
-/// before it: reads before the declaration point are not covered by the local.
-func isShadowedAt(spans: ArrayList<(Int64, String)>, index: Int64, name: String): Bool {
+/// Whether `name` at token position `index` is shadowed by a recorded local binding:
+/// only inside the binding's lexical extent, from its declaration point up to (but not
+/// including) the end of the block, loop body, case arm or catch body that scopes it.
+protected func isShadowedAt(spans: ArrayList<(Int64, Int64, String)>, index: Int64, name: String): Bool {
     for (span in spans) {
-        if (span[0] <= index && span[1] == name) {
+        if (span[0] <= index && index < span[1] && span[2] == name) {
             return true
         }
     }
@@ -1033,7 +1227,7 @@ func isShadowedAt(spans: ArrayList<(Int64, String)>, index: Int64, name: String)
 func declaredLocalNames(tokens: Tokens, start: Int64, end: Int64): HashSet<String> {
     let names = HashSet<String>()
     for (span in declaredLocalNameSpans(tokens, start, end)) {
-        names.add(span[1])
+        names.add(span[2])
     }
     names
 }
