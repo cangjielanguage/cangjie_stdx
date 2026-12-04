@@ -259,9 +259,10 @@ class HttpEngineConn1 <: HttpEngineConn & BodyProviderConn {
         var readTimer = HttpTimer.empty
         var readHeaderTimer = HttpTimer.empty
         try {
+            // arm the read timer before reading the request line
+            readTimer = setReadTimout()
             // 1. read request line
             let (line, method, requestTarget, version) = readRequestLine()
-            readTimer = setReadTimout()
             // 2. read headers
             readHeaderTimer = setReadHeaderTimout()
             let headers = readHeaderFields()
@@ -414,11 +415,6 @@ class HttpEngineConn1 <: HttpEngineConn & BodyProviderConn {
                     ThreadContext.connId = connId // set connection id for logger
                     isReadTimeout.swap(true)
                     httpLogWarn(logger, "[HttpEngineConn1 readTimer] read request timeout")
-                    let response = HttpResponseBuilder()
-                        .status(HttpStatusCode.STATUS_REQUEST_TIMEOUT)
-                        .header("connection", "close")
-                        .build()
-                    writeResponse(response)
                     close()
                     ThreadContext.connId = None // clear connection id
             }
@@ -433,11 +429,6 @@ class HttpEngineConn1 <: HttpEngineConn & BodyProviderConn {
                 =>
                     ThreadContext.connId = connId // set connection id for logger
                     httpLogWarn(logger, "[HttpEngineConn1 readHeaderTimer] read header timeout")
-                    let response = HttpResponseBuilder()
-                        .status(HttpStatusCode.STATUS_REQUEST_TIMEOUT)
-                        .header("connection", "close")
-                        .build()
-                    writeResponse(response)
                     close()
                     ThreadContext.connId = None // clear connection id
             }
