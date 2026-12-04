@@ -19,8 +19,13 @@ OAT.xml @xuanjz
 /src/stdx/syntax/ @mini-tang
 /schema/StdxSyntaxFormat.fbs @mini-tang
 
+/src/stdx/contract/ @Crownoth
+
 #stdx docs
 /doc/ @luojianing @renyi43
 
 /doc/libs_stdx/chir/ @Mr_Kang_Yi @luojianing
 /doc/libs_stdx_en/chir/ @Mr_Kang_Yi @luojianing
+
+/doc/libs_stdx/contract/ @Crownoth @luojianing
+/doc/libs_stdx_en/contract/ @Crownoth @luojianing
