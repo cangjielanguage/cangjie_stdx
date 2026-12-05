@@ -299,7 +299,10 @@ public class TlsSocket <: TlsConnection & Equatable<TlsSocket> & Hashable {
     }
 
     /**
-     * Returns the number of bytes read from TLS socket or 0 if closed or reached EOF
+     * Returns the number of bytes read from TLS socket or 0 if closed or reached EOF.
+     * A peer that closes the underlying connection without sending close_notify
+     * is a truncated TLS stream (RFC 8446 section 6.1) and throws TlsException
+     * instead of reporting a clean EOF.
      *
      * Bypass exceptions from the underlying socket.
      * Note that due to the TLS protocol nature, this may both read and write with the underlying socket.

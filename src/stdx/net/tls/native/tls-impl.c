@@ -113,13 +113,26 @@ static BIO* MapOutputBio(SSL* ssl, void* rawOutput, size_t rawOutputSize, Except
 static int SslReadFailed(SSL* ssl, int rc, ExceptionData* exception, DynMsg* dynMsg)
 {
     if ((DYN_SSL_get_shutdown(ssl, dynMsg) & SSL_SENT_SHUTDOWN) != 0) {
+        // this only serves close() convergence: the connection is terminating
+        // by our own initiative after we sent close_notify. it is not a complete
+        // truncation check - if a public half-close API is added later, clean
+        // EOF must additionally be gated by SSL_RECEIVED_SHUTDOWN here
         return CJTLS_EOF;
     }
-    if (rc == 0) {
+    if (rc <= 0) {
         // it is returned in all unknown cases
         BIO* bio = DYN_SSL_get_rbio(ssl, dynMsg);
         if (bio != NULL && DYN_BIO_eof(bio, dynMsg) != 0) {
-            return CJTLS_EOF;
+            if ((DYN_SSL_get_shutdown(ssl, dynMsg) & SSL_RECEIVED_SHUTDOWN) != 0) {
+                // close_notify was received from the peer: normal TLS shutdown
+                return CJTLS_EOF;
+            }
+            // the peer closed the underlying connection without sending close_notify,
+            // so the TLS stream may be truncated (RFC 8446 section 6.1)
+            HandleError(exception,
+                "TLS connection was closed by the peer without close_notify: received data may be truncated",
+                dynMsg);
+            return CJTLS_FAIL;
         }
     }
 
