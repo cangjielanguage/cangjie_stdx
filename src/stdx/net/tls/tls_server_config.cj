@@ -253,14 +253,14 @@ extend TlsContext {
 
         setProtoVersions(context, cfg.supportedVersions)
 
-        if (cfg.supportedVersions.contains(V1_2) && let Some(cipherSuite) <- cfg
+        if (isVersionEnabled(cfg.supportedVersions, V1_2) && let Some(cipherSuite) <- cfg
             .supportedCipherSuites
             .entryView(V1_2)
             .value) {
             setCipherSuitesV1_2(context, cipherSuite)
         }
 
-        if (cfg.supportedVersions.contains(V1_3) && let Some(cipherSuite) <- cfg
+        if (isVersionEnabled(cfg.supportedVersions, V1_3) && let Some(cipherSuite) <- cfg
             .supportedCipherSuites
             .entryView(V1_3)
             .value) {
