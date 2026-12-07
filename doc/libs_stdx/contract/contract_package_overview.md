@@ -18,7 +18,7 @@ contract 包由两个子包组成：
 | 异常契约 | 函数、属性 | `throws` | 声明在满足条件时必须抛出的异常类型。 |
 | 类型不变式 | class、struct、interface | `invariant` | 类型实例在其公开接口被调用前后必须保持的条件。 |
 | 抽象状态 | class、struct、interface、函数契约 | `variable` | 为类型（尤其是接口）声明可供契约引用的抽象状态；也可在函数契约中声明供其他子句引用的函数级辅助变量。 |
-| 契约继承 | class、struct、interface | `inherits from` / `inherits <种类> <父类型>.<名称>` | 默认不继承父契约；`inherits from` 复用父类型声明的全部契约，`inherits requires/ensures/throws/variable/invariant` 选择性继承单个命名契约（可重命名）；类级 `variable` 总是自动继承。跨包场景见下文「跨包契约继承」。 |
+| 契约继承 | class、struct、interface | `inherits from` / `inherits <种类> <父类型>.<名称>` | 默认不继承父契约；`inherits from` 复用父类型声明的全部契约，`inherits requires/ensures/throws/variable/invariant` 选择性继承单个命名契约（可重命名）；类级 `variable` 在实现类型携带类型级 `@Contract` 时自动继承。跨包场景见下文「跨包契约继承」。 |
 | 函数体断言 | 函数体 | `@contractAssert` | 在函数体内部任意位置检查的断言。 |
 | 循环不变式 | 函数体 | `@loopInvariant` | 在循环的检查点必须成立的条件。 |
 | 幽灵代码 | 函数体 | `@ghost` | 仅用于维护抽象状态、不参与业务逻辑的辅助代码。 |
@@ -41,7 +41,7 @@ extend 类型上的 @Contract 仅用于承载成员级契约：其成员函数/�
 
 **运行期**：编译期开启的制品支持一次性降级——在进程内任意位置调用 [disableContractChecks](./runtime/contract_runtime_package_api/contract_runtime_package_funcs.md#func-disablecontractchecks) 后，本进程内后续所有检查点直接跳过。降级单向、线程安全且幂等，库不提供重新开启检查的 API；在 off 版制品中该函数为空操作。除此之外，库提供只读查询 [contractCheckEnabled](./runtime/contract_runtime_package_api/contract_runtime_package_funcs.md#func-contractcheckenabled)（仅供宏展开产物使用，返回当前检查是否生效）；开关基态仅由编译期 `contract_check` 决定。
 
-检查开启时，每个契约子句在其检查点求值一次；类型不变式（`invariant`）会在该类型的成员被调用前后各求值一次，可用 `on_public`/`on_protected`/`on_private` 选择器限定检查范围，且每次契约求值伴随一次线程内求值状态的进入/退出标记。契约表达式应保持轻量，避免把使用本库的类型部署在性能敏感的热路径上。
+检查开启时，每个契约子句在其检查点求值一次；类型不变式（`invariant`）会在该类型的成员被调用前后各求值一次，可用 `on_public`/`on_protected`/`on_private` 选择器限定检查范围，且每次契约求值伴随一次线程内求值状态的进入/退出标记。其中 `requires`/`ensures`/`throws` 子句检查失败抛出的契约异常不构成异常出口，不再触发出口不变式检查；用户异常与 `@contractAssert`/`@loopInvariant` 抛出的异常仍会触发出口不变式检查。契约表达式应保持轻量，避免把使用本库的类型部署在性能敏感的热路径上。
 
 ### `@ghost` 的使用限制
 
