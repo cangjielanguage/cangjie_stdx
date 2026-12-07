@@ -180,13 +180,19 @@ func parentMeta(ty: TypeSyntax, owner: Decl, diagnostics: ArrayList<Diagnostic>,
 
 /// This type's member parameter facts per signature key: ordered parameter names (positional
 /// rename targets for inherited clause conditions) and whether the member is `static` (a
-/// static replay calls its checker without a receiver).
+/// static replay calls its checker without a receiver). `owner` may also be an `extend`: its
+/// body supplies the implementing members' parameter names, so inherited conditions are
+/// renamed by position just as for a class, struct or interface.
 private func collectChildMemberParams(owner: Decl): HashMap<String, (ArrayList<String>, Bool)> {
     let result = HashMap<String, (ArrayList<String>, Bool)>()
     let body = match (owner) {
         case value: ClassDecl => value.body
         case value: StructDecl => value.body
         case value: InterfaceDecl => value.body
+        // An extend implements the parent's members too; without this branch the
+        // parent→child parameter rename map is empty and inherited conditions keep
+        // the parent's parameter names.
+        case value: ExtendDecl => value.body
         case _ => return result
     }
     for (member in body.decls) {

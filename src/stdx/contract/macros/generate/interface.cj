@@ -421,7 +421,8 @@ func processExtendMethod(method: FuncDecl, expansion: ExtendExpansion, members: 
     let key = methodSignatureKey(method)
     let inherited = inheritedExtendMemberAttr(expansion, key, false)
     let raw = findDeferredMethodAttr(method)
-    let own = expandMemberInherits(raw, key, false, expansion.owner, expansion.diagnostics)
+    let own = expandMemberInherits(raw, key, false, expansion.owner, expansion.diagnostics,
+        childParams: (methodParameterNames(method), methodHasModifier(method, "static")))
     let attr = combineAttrs(inherited, own)
     if (attr.size > 0) {
         if (own.size > 0 && expansion.resolved.conformingMemberSignatures.contains(key) &&
