@@ -853,6 +853,23 @@ func previousSignificant(tokens: Tokens, start: Int64): Int64 {
     cursor
 }
 
+/// Index of the receiver token qualified by the dot before `index`, skipping separators
+/// on both sides of the dot (`this\n.size`, `this.\n size`), or -1 when there is none.
+func receiverBeforeDot(tokens: Tokens, index: Int64): Int64 {
+    var dot = index - 1
+    while (dot >= 0 && (tokens[dot].kind == NL || tokens[dot].kind == SEMI)) {
+        dot -= 1
+    }
+    if (dot < 0 || tokens[dot].kind != DOT) {
+        return -1
+    }
+    var receiver = dot - 1
+    while (receiver >= 0 && (tokens[receiver].kind == NL || tokens[receiver].kind == SEMI)) {
+        receiver -= 1
+    }
+    receiver
+}
+
 func insideRanges(index: Int64, ranges: ArrayList<(Int64, Int64)>): Bool {
     for (range in ranges) {
         let (open, close) = range
@@ -882,7 +899,28 @@ func isGhostMemberCall(tokens: Tokens, index: Int64, close: Int64): Bool {
     if (!precededByDot(tokens, index)) {
         return true
     }
-    return index >= 2 && isValue(tokens[index - 2], "this") || index >= 2 && isValue(tokens[index - 2], "super")
+    let receiver = receiverBeforeDot(tokens, index)
+    receiver >= 0 && (isValue(tokens[receiver], "this") || isValue(tokens[receiver], "super"))
+}
+
+/// Whether the identifier at `index` denotes a member of the type under construction:
+/// a bare `size`, `this.size`, `super.size`, or `TypeName.size`. Any other receiver
+/// (`other.size`) names a different object's member and stays allowed.
+func isEnclosingTypeMember(tokens: Tokens, index: Int64, ownerName: ?String): Bool {
+    if (!precededByDot(tokens, index)) {
+        return true
+    }
+    let receiver = receiverBeforeDot(tokens, index)
+    if (receiver < 0) {
+        return false
+    }
+    if (isValue(tokens[receiver], "this") || isValue(tokens[receiver], "super")) {
+        return true
+    }
+    match (ownerName) {
+        case Some(name) => isValue(tokens[receiver], name)
+        case None => false
+    }
 }
 
 /// True when a direct call `foo(` or a generic call `foo<...>(` follows the identifier.
@@ -1293,16 +1331,15 @@ func validateInitializerReferences(tokens: Tokens, context: TypeValidationContex
     while (index < tokens.size) {
         let token = tokens[index]
         if (token.kind == IDENTIFIER) {
-            // `precededByDot` must be excluded here too: `other.size` in the
-            // initializer reads another value's member, not the abstract variable
-            // being referenced by name.
+            // A dot qualifier only exempts *other* receivers. `this.x` / `TypeName.x` still
+            // denote this type's members, which an initializer must not read (§3.3.1).
             if (context.declaredVariables.contains(token.value) && !context.initialized.contains(token.value) &&
-                !precededByDot(tokens, index) && reported.add(token.value)) {
+                isEnclosingTypeMember(tokens, index, context.ownerName) && reported.add(token.value)) {
                 diagnostics.add(
                     Diagnostic("abstract variable initializer may only reference earlier abstract variables with initial values: `${token.value}`",
                         "type contract", Tokens(token)))
             } else if (context.memberNames.contains(token.value) && !context.declaredVariables.contains(token.value) &&
-                !precededByDot(tokens, index) && reportedMembers.add(token.value)) {
+                isEnclosingTypeMember(tokens, index, context.ownerName) && reportedMembers.add(token.value)) {
                 diagnostics.add(
                     Diagnostic("abstract variable initializer may not read ordinary members or call member functions: `${token.value}`",
                         "type contract", Tokens(token)))
