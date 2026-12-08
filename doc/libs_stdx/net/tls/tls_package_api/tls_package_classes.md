@@ -1789,7 +1789,7 @@ public override func read(buffer: Array<Byte>): Int64
 异常：
 
 - SocketException - 本端建连的底层 TCP 套接字关闭，抛出异常。
-- [TlsException](../common/tls_common_package_api/tls_common_package_exceptions.md#class-tlsexception) - 当 `buffer` 为空，或者 [TlsSocket](tls_package_classes.md#class-tlssocket) 未连接，或读取数据出现系统错误等。
+- [TlsException](../common/tls_common_package_api/tls_common_package_exceptions.md#class-tlsexception) - 当 `buffer` 为空，或者 [TlsSocket](tls_package_classes.md#class-tlssocket) 未连接，或对端未发送 close_notify 就关闭底层连接（TLS 流被截断，参见 RFC 8446 第 6.1 节），或读取数据出现系统错误等。
 
 示例：
 <!-- associated_example -->

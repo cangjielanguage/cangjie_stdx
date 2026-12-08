@@ -626,7 +626,7 @@ Return Value:
 Exceptions:
 
 - SocketException - Throws an exception if the underlying TCP socket of the local connection is closed.
-- [TlsException](../common/tls_common_package_api/tls_common_package_exceptions.md#class-tlsexception) - Throws an exception if `buffer` is empty, or if [TlsSocket](tls_package_classes.md#class-tlssocket) is not connected, or if a system error occurs during data reading.
+- [TlsException](../common/tls_common_package_api/tls_common_package_exceptions.md#class-tlsexception) - Throws an exception if `buffer` is empty, or if [TlsSocket](tls_package_classes.md#class-tlssocket) is not connected, or if the peer closes the underlying connection without sending a close_notify alert (the TLS stream is truncated; see RFC 8446, section 6.1), or if a system error occurs during data reading.
 
 ### func toString()
 
