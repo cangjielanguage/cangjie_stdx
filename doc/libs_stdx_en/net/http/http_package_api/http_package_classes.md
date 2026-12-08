@@ -3407,7 +3407,7 @@ Return Value:
 public func readHeaderTimeout(timeout: Duration): ServerBuilder
 ```
 
-Function: Sets the maximum duration for reading a request header. Closes connection if exceeded. Default is unlimited.
+Function: Sets the maximum duration for reading a request header. Closes connection if exceeded. Default is unlimited. When the timeout expires, the server closes the connection directly without sending a response.
 
 Parameters:
 
@@ -3423,7 +3423,7 @@ Return Value:
 public func readTimeout(timeout: Duration): ServerBuilder
 ```
 
-Function: Sets the maximum duration for reading a complete request. Closes connection if exceeded. Default is unlimited. It is recommended to set this explicitly in production. Otherwise, slow requests may keep connections and server resources occupied for too long, increasing the risk of slow-request attacks.
+Function: Sets the maximum duration for reading a complete request. Closes connection if exceeded. Default is unlimited. The duration covers the entire process from waiting for a request until the request is fully read, including the idle time waiting for the next request on a keep-alive connection; when the timeout expires, the server closes the connection directly without sending a response. It is recommended to set this explicitly in production. Otherwise, slow requests may keep connections and server resources occupied for too long, increasing the risk of slow-request attacks.
 
 Parameters:
 
