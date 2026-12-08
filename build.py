@@ -122,6 +122,7 @@ def generate_cmake_defs(args):
         "-DCMAKE_BUILD_TYPE=" + args.build_type.value,
         "-DCMAKE_TOOLCHAIN_FILE=../../build/common/" + toolchain_file,
         "-DCMAKE_INSTALL_PREFIX=" + install_prefix,
+        "-DCANGJIE_ENABLE_WERROR=" + bool_to_opt(args.werror),
         "-DCANGJIE_TARGET_LIB=" + (";".join(args.target_lib) if args.target_lib else ""),
         "-DCANGJIE_TARGET_TOOLCHAIN=" + (args.target_toolchain if args.target_toolchain else ""),
         "-DCANGJIE_INCLUDE=" + (";".join(args.include) if args.include else ""),
@@ -386,6 +387,10 @@ def main():
     )
     parser_build.add_argument(
         "--jobs", dest="jobs", type=int, default=0, help="run N jobs in parallel (0 means default)"
+    )
+    parser_build.add_argument(
+        "-W", dest="werror", action="store_false",
+        help="build without -Werror -Wall, for compilers reporting more warnings than the pinned clang"
     )
     parser_build.add_argument(
         "--target", dest="target", type=str, choices=TARGET_DICTIONARY.keys(),

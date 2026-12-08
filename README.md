@@ -168,6 +168,7 @@ python3 build.py install
 
     - `-t` or `--build-type`，specifies the type of build artifact, which can be either `release` or `debug`
     - `--target-lib` specifies the openssl lib directory
+    - `-W` builds without `-Werror` and `-Wall`. By default these warning options are enabled.
 
 3. `build.py install` command installs the build artifacts to the `target` directory.
 
