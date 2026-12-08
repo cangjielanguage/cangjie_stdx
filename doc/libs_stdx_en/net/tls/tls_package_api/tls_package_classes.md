@@ -169,6 +169,8 @@ public mut prop supportedCipherSuites: Map<TlsVersion, Array<String>>
 
 Function: Sets or gets the cipher suites corresponding to each TLS version.
 
+The pinned suites take effect whenever the corresponding TLS version is enabled; an empty `supportedVersions` list means all supported versions are enabled. If the two ends pin TLS suites with no intersection, the handshake fails.
+
 Type: Map\<[TlsVersion](../common/tls_common_package_api/tls_common_package_enums.md#enum-tlsversion), Array\<String>>
 
 Exceptions:

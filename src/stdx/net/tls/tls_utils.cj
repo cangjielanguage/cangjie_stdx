@@ -29,6 +29,16 @@ extend TlsVersion {
 }
 
 /*
+ * An empty supportedVersions keeps the library defaults, i.e. all supported
+ * versions are enabled, matching how setProtoVersions treats an empty list.
+ * A non-empty list enables only the versions it names: cipher suite pins for
+ * other versions are not applied.
+ */
+func isVersionEnabled(supportedVersions: Array<TlsVersion>, version: TlsVersion): Bool {
+    supportedVersions.isEmpty() || supportedVersions.contains(version)
+}
+
+/*
  * @throws TlsException while the minVersion and maxVersion are not set together,
  * or proto versions is set failed.
  */

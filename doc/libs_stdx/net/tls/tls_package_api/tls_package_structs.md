@@ -680,6 +680,8 @@ public mut prop supportedCipherSuites: Map<TlsVersion, Array<String>>
 
 功能：设置或获取每个 TLS 版本对应的密码套件。
 
+只要对应的 TLS 版本被启用，所配置的套件即会生效；`supportedVersions` 为空表示启用全部受支持版本。双端所配置的套件无交集时，握手失败。
+
 类型：Map\<[TlsVersion](../common/tls_common_package_api/tls_common_package_enums.md#enum-tlsversion), Array\<String>>
 
 异常：
@@ -1243,6 +1245,8 @@ public mut prop supportedCipherSuites: Map<TlsVersion, Array<String>>
 ```
 
 功能：设置或获取每个 TLS 版本对应的密码套件。
+
+只要对应的 TLS 版本被启用，所配置的套件即会生效；`supportedVersions` 为空表示启用全部受支持版本。双端所配置的套件无交集时，握手失败。
 
 类型：Map\<[TlsVersion](../common/tls_common_package_api/tls_common_package_enums.md#enum-tlsversion), Array\<String>>
 
