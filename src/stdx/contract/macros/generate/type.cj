@@ -10,9 +10,12 @@ package stdx.contract.macros.generate
 
 import stdx.contract.macros.inheritance.{ContractMetaData, ResolvedTypeContract, attrOriginHasOwner, canonicalDeclaringTypeName, collectAllMemberSignatures, collectValueMemberNames, declaredTypeName, declaredTypeParameters, expandMemberInherits, memberConditionIsMaterializable, methodSignatureKey, recordDeclaredAttrOrigin, registerMetaData, reportInheritedNameConflicts, resolveTypeContract, sanitizeCheckerPart, unionInto}
 import stdx.contract.macros.parse.{parseFunctionContract, parsePropertyContract}
-import stdx.contract.macros.syntax.{Diagnostic, FunctionClause, FunctionContract, IdentifierSyntax, PropContract, PropKind, TypeContract}
+import stdx.contract.macros.syntax.{Diagnostic, FunctionClause, FunctionContract, IdentifierSyntax, PropContract, PropKind, TypeClause, TypeContract}
 import stdx.contract.macros.tokens.{isValue}
 import stdx.contract.macros.validation.astGetOrDefault
+import stdx.contract.macros.validation.StaticReadContext
+import stdx.contract.macros.validation.instanceMemberNames
+import stdx.contract.macros.validation.reportStaticAuxReads
 import stdx.contract.macros.validation.validateVariableMemberNames
 import stdx.contract.runtime.ContractVisibility
 import std.ast.{ASTException, Body, ClassDecl, Decl, DiagReportLevel, FuncDecl, Modifier, PrimaryCtorDecl, PropDecl, StructDecl, Token, Tokens, TypeNode, VarDecl, diagReport}
@@ -101,6 +104,49 @@ func absorbDeferredMemberContracts(contract: ResolvedTypeContract, body: Body, o
     }
 }
 
+/// A static member function's contract clauses may only reference static auxiliary
+/// variables and static members. cjc would reject the generated check anyway, but its
+/// message does not point at the contract clause; report it against the offending clause
+/// here.
+///
+/// Only the member's own raw clauses are scanned, before inherited clauses are merged;
+/// parent-declared clauses are validated in the parent's own expansion. Static property
+/// contracts and members declared in `extend` blocks are not covered by this scan.
+func reportStaticMemberContractReads(method: FuncDecl, raw: Tokens, contract: ResolvedTypeContract,
+    owner: Decl, diagnostics: ArrayList<Diagnostic>): Unit {
+    if (raw.size == 0 || !methodHasModifier(method, "static")) {
+        return
+    }
+    let instanceVariables = HashSet<String>()
+    for (clause in contract.clauses) {
+        if (let TypeClause.Variable(variable) <- clause.clause) {
+            if (!variable.isStatic) {
+                instanceVariables.add(variable.name.name)
+            }
+        }
+    }
+    let instanceMembers = instanceMemberNames(owner)
+    if (instanceVariables.isEmpty() && instanceMembers.isEmpty()) {
+        return
+    }
+    // Parameters and the member's own function-level `variable`s are legal names in the
+    // contract and must not be mistaken for type members of the same name.
+    let skip = HashSet<String>()
+    for (name in methodParameterNames(method)) {
+        skip.add(name)
+    }
+    let parsed = parseFunctionContract(raw) // cjlint-ignore !G.VAR.02 the parse result is shared by the error check and the clause collection; narrowing would force a re-parse
+    if (!parsed.hasError()) {
+        for (clause in parsed.value.clauses) {
+            if (let FunctionClause.Variable(variable) <- clause) {
+                skip.add(variable.name.name)
+            }
+        }
+    }
+    let context = StaticReadContext(instanceVariables, instanceMembers, skip)
+    reportStaticAuxReads(raw, context, "a static member function contract", diagnostics)
+}
+
 func absorbDeferredMethodContract(contract: ResolvedTypeContract, method: FuncDecl, owner: Decl,
     diagnostics: ArrayList<Diagnostic>): Unit {
     // A member without its own contract still hosts local functions whose
@@ -114,6 +160,7 @@ func absorbDeferredMethodContract(contract: ResolvedTypeContract, method: FuncDe
     // inherited) clause text of this member is kept consistent with.
     let methodParams = methodParameterNames(method)
     let raw = findDeferredMethodAttr(method)
+    reportStaticMemberContractReads(method, raw, contract, owner, diagnostics)
     let own = expandMemberInherits(raw, key, false, owner, diagnostics,
         childParams: (methodParams, methodHasModifier(method, "static")))
     if (own.size > 0) {

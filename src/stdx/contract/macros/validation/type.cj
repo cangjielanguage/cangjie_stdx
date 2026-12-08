@@ -8,7 +8,7 @@
 
 package stdx.contract.macros.validation
 
-import stdx.contract.macros.syntax.{Diagnostic, TypeClause, TypeContract, TypeSyntax, VariableClause}
+import stdx.contract.macros.syntax.{Diagnostic, InvariantClause, TypeClause, TypeContract, TypeSyntax, VariableClause}
 import stdx.contract.macros.tokens.{destructuringGroupSpans, isValue, lambdaAndCaseBindingSpans, precededByDot, skipSeparators}
 import std.ast.{ASTException, Body, ClassDecl, Decl, DiagReportLevel, ExtendDecl, FuncDecl, FuncParam, InterfaceDecl, Modifier, PrimaryCtorDecl, PropDecl, StructDecl, Token, TokenKind, Tokens, VarDecl, VarPattern, diagReport}
 import std.collection.{ArrayList, HashMap, HashSet, contains, isEmpty}
@@ -81,6 +81,7 @@ class TypeValidationContext {
     let ownerName: ?String
     let invariantNames = HashSet<String>()
     let variableNames = HashSet<String>()
+    let variableStaticness = HashMap<String, Bool>()
     let variableTokens = HashMap<String, Tokens>()
 
     init(owner: Decl, declaredVariables: HashSet<String>, instanceVariables: HashSet<String>,
@@ -134,48 +135,73 @@ func extendClauseDiagnostic(clause: TypeClause): Option<(Tokens, String)> {
 func validateTypeClause(clause: TypeClause, context: TypeValidationContext,
     diagnostics: ArrayList<Diagnostic>): Unit {
     match (clause) {
-        case TypeClause.Invariant(invariant) =>
-            if (invariant.isStatic) {
-                // A `static invariant` may only use static members.
-                reportStaticContextReads(invariant.condition.tokens, context, "a `static invariant`",
-                    HashSet<String>(), diagnostics)
-            }
-            if (let Some(name) <- invariant.name) {
-                if (context.invariantNames.contains(name.name)) {
-                    diagnostics.add(
-                        Diagnostic("duplicate invariant name `${name.name}`", "type contract", name.tokens))
-                } else {
-                    context.invariantNames.add(name.name)
-                }
-            }
-        case TypeClause.Variable(variable) =>
-            let name = variable.name.name
-            if (context.memberNames.contains(name)) {
-                diagnostics.add(
-                    Diagnostic("abstract variable name `${name}` conflicts with an existing member of the same name",
-                        "type contract", variable.name.tokens))
-            } else if (storageNameClash(name, context.declaredVariables)) {
-                // Two `variable` clauses can collide through generation: `variable x`
-                // creates storage named `_abs_x`, so `variable _abs_x` would generate a
-                // property with the same name and the compiler would only say
-                // "redefinition of '_abs_x'". Report the collision against the clauses.
-                diagnostics.add(
-                    Diagnostic("abstract variable name `${name}` collides with the storage of another `variable` clause (storage names are prefixed with `_abs_`); rename one of the clauses",
-                        "type contract", variable.name.tokens))
-            } else if (context.variableNames.contains(name)) {
-                diagnostics.add(
-                    Diagnostic("duplicate abstract variable name `${name}`", "type contract",
-                        variable.name.tokens))
-            } else {
-                context.variableNames.add(name)
-            }
-            context.variableTokens.add(name, variable.name.tokens)
-            validateVariableDeclaration(variable, context, diagnostics)
-            if (variable.initExpr.isSome()) {
-                context.initialized.add(name)
-            }
+        case TypeClause.Invariant(invariant) => validateTypeInvariantClause(invariant, context, diagnostics)
+        case TypeClause.Variable(variable) => validateTypeVariableClause(variable, context, diagnostics)
         case TypeClause.Inherits(_) => ()
         case TypeClause.InvariantInherit(_) => ()
+    }
+}
+
+/// A `static invariant` may only use static members, and its label must be unique among
+/// the type's invariants.
+func validateTypeInvariantClause(invariant: InvariantClause, context: TypeValidationContext,
+    diagnostics: ArrayList<Diagnostic>): Unit {
+    if (invariant.isStatic) {
+        reportStaticContextReads(invariant.condition.tokens, context, "a `static invariant`",
+            HashSet<String>(), diagnostics)
+    }
+    if (let Some(name) <- invariant.name) {
+        if (context.invariantNames.contains(name.name)) {
+            diagnostics.add(
+                Diagnostic("duplicate invariant name `${name.name}`", "type contract", name.tokens))
+        } else {
+            context.invariantNames.add(name.name)
+        }
+    }
+}
+
+/// An abstract `variable` clause must not collide with an existing member, with another
+/// clause's `_abs_` storage, or with another clause's name.
+func validateTypeVariableClause(variable: VariableClause, context: TypeValidationContext,
+    diagnostics: ArrayList<Diagnostic>): Unit {
+    let name = variable.name.name
+    if (context.memberNames.contains(name)) {
+        diagnostics.add(
+            Diagnostic("abstract variable name `${name}` conflicts with an existing member of the same name",
+                "type contract", variable.name.tokens))
+    } else if (storageNameClash(name, context.declaredVariables)) {
+        // Two `variable` clauses can collide through generation: `variable x`
+        // creates storage named `_abs_x`, so `variable _abs_x` would generate a
+        // property with the same name and the compiler would only say
+        // "redefinition of '_abs_x'". Report the collision against the clauses.
+        diagnostics.add(
+            Diagnostic("abstract variable name `${name}` collides with the storage of another `variable` clause (storage names are prefixed with `_abs_`); rename one of the clauses",
+                "type contract", variable.name.tokens))
+    } else if (context.variableNames.contains(name)) {
+        // Same-name clauses that differ in staticness still generate the same
+        // `_abs_` storage name, so point at the storage clash rather than a plain
+        // duplicate: one of the two must be renamed (or aligned).
+        let sameStaticness = match (context.variableStaticness.get(name)) {
+            case Some(previous) => variable.isStatic == previous
+            case None => true
+        }
+        if (sameStaticness) {
+            diagnostics.add(
+                Diagnostic("duplicate abstract variable name `${name}`", "type contract",
+                    variable.name.tokens))
+        } else {
+            diagnostics.add(
+                Diagnostic("abstract variable name `${name}` collides with the storage of another `variable` clause (a static and an instance clause share the `_abs_` storage name); rename one of the clauses",
+                    "type contract", variable.name.tokens))
+        }
+    } else {
+        context.variableNames.add(name)
+        context.variableStaticness.add(name, variable.isStatic)
+    }
+    context.variableTokens.add(name, variable.name.tokens)
+    validateVariableDeclaration(variable, context, diagnostics)
+    if (variable.initExpr.isSome()) {
+        context.initialized.add(name)
     }
 }
 
@@ -258,7 +284,8 @@ func validateCallableAuxiliaryAccess(method: FuncDecl, context: TypeValidationCo
     if (isStatic) {
         // Static members and `static init` may only use static auxiliary variables
         // and other static members.
-        reportStaticContextReads(tokens, context, "a static context", parameters, diagnostics)
+        reportStaticContextReads(tokens, context, "a static context (including `@ghost` blocks)", parameters,
+            diagnostics)
     }
     if (method.identifier.value == "init") {
         let scopeVariables = if (isStatic) {
@@ -531,9 +558,16 @@ func markAssignmentsInRange(tokens: Tokens, begin: Int64, range: (Int64, Int64),
 /// same-name static declaration are excluded (the overload may resolve statically).
 func reportStaticContextReads(tokens: Tokens, validation: TypeValidationContext, label: String,
     skipNames: HashSet<String>, diagnostics: ArrayList<Diagnostic>): Unit {
-    let instanceVariables = validation.instanceVariables
-    let instanceMembers = validation.instanceMembers
-    if (instanceVariables.isEmpty() && instanceMembers.isEmpty()) {
+    let context = StaticReadContext(validation.instanceVariables, validation.instanceMembers, skipNames)
+    reportStaticAuxReads(tokens, context, label, diagnostics)
+}
+
+/// Scan contract-clause tokens of a static context for instance auxiliary variables and
+/// instance members. Shared by the body scan (`reportStaticContextReads`) and the
+/// static-member contract scan performed by the generation step.
+public func reportStaticAuxReads(tokens: Tokens, context: StaticReadContext, label: String,
+    diagnostics: ArrayList<Diagnostic>): Unit {
+    if (context.instanceVariables.isEmpty() && context.instanceMembers.isEmpty()) {
         return
     }
     let shadowed = declaredLocalNames(tokens, 0, tokens.size)
@@ -541,15 +575,16 @@ func reportStaticContextReads(tokens: Tokens, validation: TypeValidationContext,
     var index = 0
     while (index < tokens.size) {
         let token = tokens[index]
-        if (token.kind == IDENTIFIER && !shadowed.contains(token.value) && !skipNames.contains(token.value) &&
+        if (token.kind == IDENTIFIER && !shadowed.contains(token.value) && !context.skipNames.contains(token.value) &&
             !precededByDot(tokens, index) && !followedByCallOrLabel(tokens, index) &&
-            instanceVariables.contains(token.value) && reported.add(token.value)) {
+            context.instanceVariables.contains(token.value) && reported.add(token.value)) {
             diagnostics.add(
                 Diagnostic("instance auxiliary variable `${token.value}` cannot be accessed from ${label}",
                     "type contract", Tokens(token)))
-        } else if (token.kind == IDENTIFIER && !shadowed.contains(token.value) && !skipNames.contains(token.value) &&
+        } else if (token.kind == IDENTIFIER && !shadowed.contains(token.value) &&
+            !context.skipNames.contains(token.value) &&
             !precededByDot(tokens, index) && !followedByLabelColon(tokens, index) && // cjlint-ignore !G.EXP.03 pure lookahead; short-circuit keeps per-token work minimal
-            instanceMembers.contains(token.value) && reported.add(token.value)) {
+            context.instanceMembers.contains(token.value) && reported.add(token.value)) {
             // A call position (`name(...)`) is reported too: calling an instance function
             // from a static context is itself illegal (the implicit `this` cannot bind).
             // Only a named-argument label or a type annotation stays exempt.
@@ -564,7 +599,7 @@ func reportStaticContextReads(tokens: Tokens, validation: TypeValidationContext,
 /// Non-static member names (functions, properties, fields) declared directly on
 /// the type, excluding names that also have a same-name static declaration
 /// (such overloads may resolve statically).
-func instanceMemberNames(owner: Decl): HashSet<String> {
+public func instanceMemberNames(owner: Decl): HashSet<String> {
     let names = HashSet<String>()
     let staticNames = HashSet<String>() // cjlint-ignore !G.VAR.02 the set is filled by the static scan and consumed by the instance scan
     if (let Some(body) <- memberBody(owner)) {
@@ -856,18 +891,11 @@ func previousSignificant(tokens: Tokens, start: Int64): Int64 {
 /// Index of the receiver token qualified by the dot before `index`, skipping separators
 /// on both sides of the dot (`this\n.size`, `this.\n size`), or -1 when there is none.
 func receiverBeforeDot(tokens: Tokens, index: Int64): Int64 {
-    var dot = index - 1
-    while (dot >= 0 && (tokens[dot].kind == NL || tokens[dot].kind == SEMI)) {
-        dot -= 1
-    }
+    let dot = previousSignificant(tokens, index - 1)
     if (dot < 0 || tokens[dot].kind != DOT) {
         return -1
     }
-    var receiver = dot - 1
-    while (receiver >= 0 && (tokens[receiver].kind == NL || tokens[receiver].kind == SEMI)) {
-        receiver -= 1
-    }
-    receiver
+    previousSignificant(tokens, dot - 1)
 }
 
 func insideRanges(index: Int64, ranges: ArrayList<(Int64, Int64)>): Bool {

@@ -83,6 +83,18 @@ func genConstructorBody(contract: FunctionContract, block: Block): Unit {
     let catchNodes = genConstructorCatch(contract, enabled, expansion)
     block.nodes = prefix
     block.nodes.add(parseDecl(quote(let $(enabled) = _contract_gateEnabled())))
+    // Records an exception escaping this constructor's own exit checks (`ensures`/`throws`).
+    // A failure there is a contract violation, not an exceptional exit (spec §3.3.2), so the
+    // wrapper catch must not run the type invariants or the `throws` dispatch for it. The
+    // wrapper catch compares the propagating exception against this record by reference:
+    // a user `catch` may swallow the violation and let the body throw something else, which
+    // must still take the exceptional-exit path.
+    block.nodes.add(parseDecl(quote(var _contract_ctor_exit_failure: ?Exception = None)))
+    // Set only while this constructor's own exit checks run; reset in `finally` so no
+    // exception path can leave it set.
+    if (expansion.exitCheckTokens.isSome()) {
+        block.nodes.add(parseDecl(quote(var _contract_ctor_in_exit_check = false)))
+    }
     block.nodes.add(all: expansion.holderNodes)
     if (expansion.hasPreSnapshots) {
         // `$pre` arguments must not run while checks are disabled, but a constructor
@@ -145,7 +157,26 @@ func buildConstructorExpansion(contract: FunctionContract, names: HashSet<String
     expansion.exitCheckTokens = if (exitTokens.size == 0) {
         None
     } else {
-        Some(quote(if ($(enabled)) { $(exitTokens) }))
+        // Flag the exit-check region so an exception escaping it can be told apart from an
+        // exceptional exit (spec §3.3.2). The flag is reset in `finally`, so a user `catch`
+        // that swallows a violation cannot leave it set; the escaping exception is recorded
+        // instead, and the wrapper catch identifies it by reference.
+        let tokens = quote(
+            if ($(enabled)) {
+                _contract_ctor_in_exit_check = true
+                try {
+                    $(exitTokens)
+                } catch (_contract_exit_exception: Exception) {
+                    if (_contract_ctor_in_exit_check) {
+                        _contract_ctor_exit_failure = _contract_exit_exception
+                    }
+                    throw _contract_exit_exception
+                } finally {
+                    _contract_ctor_in_exit_check = false
+                }
+            }
+        )
+        Some(tokens)
     }
     expansion
 }
@@ -195,6 +226,18 @@ func constructorPlainBodyTokens(nodes: ArrayList<Node>): Tokens {
 func genConstructorCatch(contract: FunctionContract, enabled: Token,
     expansion: ConstructorExpansion): Tokens {
     let catchNodes = Tokens()
+    // An exception escaping this constructor's own exit checks (`ensures`/`throws`) is a
+    // contract violation, not an exceptional exit (spec §3.3.2): rethrow it before the
+    // exceptional-exit invariants and `throws` handling. The record is compared by
+    // reference, so an exception the user threw after swallowing the violation is still
+    // treated as an exceptional exit.
+    appendStatement(catchNodes,
+        quote(
+        if (_contract_ctor_exit_failure.isSome() &&
+            refEq(_contract_ctor_exit_failure.getOrThrow(), _contract_exception)) {
+            throw _contract_exception
+        }
+    ))
     if (expansion.throwsDeclared) {
         catchNodes.append(
             quote(
@@ -706,10 +749,21 @@ func isSingleIdentifier(tokens: Tokens, expected: String): Bool {
 /// Prepend the invariant check to every catch of the constructor's wrapper try: the
 /// exceptional exit checks invariants first, before the contract-exception dispatch
 /// and the `throws` violation checks.
+///
+/// The exception may also come from this constructor's own exit checks (`ensures`/`throws`
+/// violation or an error while evaluating them). Such a contract violation is not an
+/// exceptional exit (spec §3.3.2), so the invariants are skipped in that case. Contract
+/// exceptions thrown by the business body (including nested contract-checked calls) still
+/// take the exceptional-exit path, mirroring member functions.
 func injectCatchInvariants(tryExpr: TryExpr, invariantTokens: Tokens): Unit {
     for (catchBlock in tryExpr.catchBlocks) {
         let prepended = ArrayList<Node>()
-        prepended.add(parseExpr(invariantTokens))
+        prepended.add(parseExpr(quote(
+            if (!(_contract_ctor_exit_failure.isSome() &&
+                refEq(_contract_ctor_exit_failure.getOrThrow(), _contract_exception))) {
+                $(invariantTokens)
+            }
+        )))
         for (existing in catchBlock.nodes) {
             prepended.add(existing)
         }

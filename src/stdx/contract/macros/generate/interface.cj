@@ -113,6 +113,7 @@ func processInterfaceMethod(method: FuncDecl, expansion: InterfaceExpansion,
     // and implementors rename their positional counterparts from the metadata.
     let methodParams = methodParameterNames(method)
     let raw = findDeferredMethodAttr(method)
+    reportStaticMemberContractReads(method, raw, expansion.resolved, expansion.owner, expansion.diagnostics)
     let attr = expandMemberInherits(raw, key, false, expansion.owner, expansion.diagnostics,
         childParams: (methodParams, methodHasModifier(method, "static")))
     // The member's own parameter names override any propagated record: the stored

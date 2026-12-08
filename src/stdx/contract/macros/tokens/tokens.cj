@@ -114,6 +114,26 @@ public func isSeparator(token: Token): Bool {
 }
 
 /**
+ * @brief Index of the last significant token before `index`.
+ *
+ * Scanning back over separators (line breaks and semicolons), returns the index of the
+ * previous token that is neither, or `-1` when only separators precede `index`.
+ *
+ * Internal helper for macro expansion; not part of the public documentation API.
+ *
+ * @param tokens The token stream to scan.
+ * @param index The position to scan back from (exclusive).
+ * @return The index of the previous significant token, or `-1`.
+ */
+public func previousSignificantIndex(tokens: Tokens, index: Int64): Int64 {
+    var cursor = index - 1
+    while (cursor >= 0 && isSeparator(tokens[cursor])) {
+        cursor -= 1
+    }
+    cursor
+}
+
+/**
  * @brief Tells whether the identifier at `index` is accessed through a qualifier (`a.x`).
  *
  * Scanning back over separators, the previous significant token must be a dot.
@@ -125,16 +145,8 @@ public func isSeparator(token: Token): Bool {
  * @return `true` when the identifier is accessed through a qualifier.
  */
 public func precededByDot(tokens: Tokens, index: Int64): Bool {
-    var cursor = index - 1
-    while (cursor >= 0) {
-        let token = tokens[cursor]
-        if (isSeparator(token)) {
-            cursor -= 1
-            continue
-        }
-        return token.kind == DOT
-    }
-    false
+    let cursor = previousSignificantIndex(tokens, index)
+    cursor >= 0 && tokens[cursor].kind == DOT
 }
 
 /**
