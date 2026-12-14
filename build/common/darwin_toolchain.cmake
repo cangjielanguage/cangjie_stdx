@@ -8,7 +8,12 @@
 set(CMAKE_SYSTEM_NAME Darwin)
 set(DARWIN ON)
 
-set(WARNINGS_SETTINGS "-Wall -Werror -Wdate-time -Wno-unknown-pragmas")
+option(CANGJIE_ENABLE_WERROR "Treat compiler warnings as errors (-Wall -Werror)" ON)
+if(CANGJIE_ENABLE_WERROR)
+    set(WARNINGS_SETTINGS "-Wall -Werror -Wdate-time -Wno-unknown-pragmas")
+else()
+    set(WARNINGS_SETTINGS "-Wdate-time -Wno-unknown-pragmas")
+endif()
 set(C_OTHER_FLAGS "-fsigned-char")
 set(CXX_OTHER_FLAGS "-Weffc++")
 set(OTHER_FLAGS "-pipe -fno-common -fno-strict-aliasing -fPIC -fstack-protector-all")
