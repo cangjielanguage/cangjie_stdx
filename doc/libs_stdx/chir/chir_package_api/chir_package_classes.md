@@ -10165,7 +10165,7 @@ main() {
 运行结果：
 
 ```text
-fn_destroySelf_before: true
+fn_destroySelf_after: true
 ```
 
 ### func setEntryBlock(Block)
@@ -22700,37 +22700,32 @@ main() {
 op_eq_TryUnaryExpression: true
 ```
 
-## class VArrayBuilder
+## class TryVArrayBuilder
 
 ```cangjie
-public class VArrayBuilder <: Expression & Equatable<VArrayBuilder> {}
+public class TryVArrayBuilder <: Expression & Equatable<TryVArrayBuilder> {}
 ```
 
-功能：VArray 构建器表达式。
+功能：表示带异常处理的 VArray 构建表达式。
+
+该表达式是终结指令，[isTerminator](#func-isterminator) 和 [hasExceptionBranch](#func-hasexceptionbranch) 均返回 `true`。构建成功后进入正常分支，初始化抛出异常时进入异常分支。
+
+支持按值重复初始化和按函数初始化。未使用的初始化参数必须是表示 null 的 [Constant](#class-constant) 的结果值，可通过 [CHIRBuilder](#class-chirbuilder) 的 [createConstant](#func-createconstantliteralvalue) 方法和 [NullLiteral](#class-nullliteral) 构造。
 
 父类型：
 
-- Expression
-- Equatable\<VArrayBuilder>
+- [Expression](#class-expression)
+- Equatable\<TryVArrayBuilder>
 
-### static func create(Type, Value, Value, Value)
+### prop errorBranch
 
 ```cangjie
-public static func create(retTy: Type, size: Value, initVal: Value, initFunc: Value): VArrayBuilder
+public prop errorBranch: Block
 ```
 
-功能：创建 VArray 构建器表达式，指定返回类型、数组大小、初始值与初始化函数。
+功能：获取初始化抛出异常时跳转的目标基本块。
 
-参数：
-
-- retTy: Type - 返回类型。
-- size: Value - 数组大小。
-- initVal: Value - 初始值。
-- initFunc: Value - 初始化函数。
-
-返回值：
-
-- [VArrayBuilder](#class-varraybuilder) - VArray 构建器表达式实例。
+类型：[Block](#class-block)
 
 示例：
 
@@ -22740,13 +22735,498 @@ import stdx.chir.*
 
 main() {
     let pkg = Package("demo", AccessLevel.Public)
-    let f = pkg.addFunction(FuncType.get([IntType.getInt32(), IntType.getInt32(), FuncType.get([IntType.getInt32()], IntType.getInt32())], VArrayType.get(IntType.getInt32(), 5)), "f_m", "f", "demo")
+    let i32 = IntType.getInt32()
+    let i64 = IntType.getInt64()
+    let initTy = FuncType.get([i64], i32)
+    let f = pkg.addFunction(FuncType.get([], UnitType.get()), "f_m", "f", "demo")
     f.initBody()
-    let sizeVal = f.parameters[0]
-    let initVal = f.parameters[1]
-    let initFunc = f.parameters[2]
-    let builder = VArrayBuilder.create(VArrayType.get(IntType.getInt32(), 5), sizeVal, initVal, initFunc)
-    println("static_create: ${builder.result.toString().size > 0}")
+    let body = f.body.getOrThrow()
+    let builder = CHIRBuilder(InsertPosition.AtEnd(body.entryBlock))
+    let size = builder.createConstant(IntLiteral.get(i64, 2u64)).result
+    let initVal = builder.createConstant(IntLiteral.get(i32, 7u64)).result
+    let initFunc = builder.createConstant(NullLiteral.get(initTy)).result
+    let normal = body.appendBlock()
+    let err = body.appendBlock()
+    normal.appendExpr(Exit.create())
+    err.appendExpr(Exit.create())
+    let expr = builder.createTryVArrayBuilder(VArrayType.get(i32, 2), size, initVal, initFunc, normal, err)
+    let ok = expr.errorBranch == err
+    println("prop_errorBranch: ${ok}")
+}
+```
+
+运行结果：
+
+```text
+prop_errorBranch: true
+```
+
+### prop initFunc
+
+```cangjie
+public prop initFunc: Value
+```
+
+功能：获取初始化函数。按值初始化时，该属性为表示 null 的 [Constant](#class-constant) 的结果值，其类型为初始化函数类型。
+
+类型：[Value](#class-value)
+
+示例：
+
+<!-- verify -->
+```cangjie
+import stdx.chir.*
+
+main() {
+    let pkg = Package("demo", AccessLevel.Public)
+    let i32 = IntType.getInt32()
+    let i64 = IntType.getInt64()
+    let initTy = FuncType.get([i64], i32)
+    let f = pkg.addFunction(FuncType.get([], UnitType.get()), "f_m", "f", "demo")
+    f.initBody()
+    let body = f.body.getOrThrow()
+    let builder = CHIRBuilder(InsertPosition.AtEnd(body.entryBlock))
+    let size = builder.createConstant(IntLiteral.get(i64, 2u64)).result
+    let initVal = builder.createConstant(NullLiteral.get(i32)).result
+    let initFunc = pkg.addFunction(initTy, "init_m", "init", "demo")
+    let normal = body.appendBlock()
+    let err = body.appendBlock()
+    normal.appendExpr(Exit.create())
+    err.appendExpr(Exit.create())
+    let expr = builder.createTryVArrayBuilder(VArrayType.get(i32, 2), size, initVal, initFunc, normal, err)
+    let ok = expr.initFunc == initFunc
+    println("prop_initFunc: ${ok}")
+}
+```
+
+运行结果：
+
+```text
+prop_initFunc: true
+```
+
+### prop initVal
+
+```cangjie
+public prop initVal: Value
+```
+
+功能：获取按值初始化时使用的元素值。使用初始化函数时，该属性为表示 null 的 [Constant](#class-constant) 的结果值，其类型为数组元素类型。
+
+类型：[Value](#class-value)
+
+示例：
+
+<!-- verify -->
+```cangjie
+import stdx.chir.*
+
+main() {
+    let pkg = Package("demo", AccessLevel.Public)
+    let i32 = IntType.getInt32()
+    let i64 = IntType.getInt64()
+    let initTy = FuncType.get([i64], i32)
+    let f = pkg.addFunction(FuncType.get([], UnitType.get()), "f_m", "f", "demo")
+    f.initBody()
+    let body = f.body.getOrThrow()
+    let builder = CHIRBuilder(InsertPosition.AtEnd(body.entryBlock))
+    let size = builder.createConstant(IntLiteral.get(i64, 2u64)).result
+    let initVal = builder.createConstant(IntLiteral.get(i32, 7u64)).result
+    let initFunc = builder.createConstant(NullLiteral.get(initTy)).result
+    let normal = body.appendBlock()
+    let err = body.appendBlock()
+    normal.appendExpr(Exit.create())
+    err.appendExpr(Exit.create())
+    let expr = builder.createTryVArrayBuilder(VArrayType.get(i32, 2), size, initVal, initFunc, normal, err)
+    let ok = expr.initVal == initVal
+    println("prop_initVal: ${ok}")
+}
+```
+
+运行结果：
+
+```text
+prop_initVal: true
+```
+
+### prop normalBranch
+
+```cangjie
+public prop normalBranch: Block
+```
+
+功能：获取构建成功后跳转的目标基本块。
+
+类型：[Block](#class-block)
+
+示例：
+
+<!-- verify -->
+```cangjie
+import stdx.chir.*
+
+main() {
+    let pkg = Package("demo", AccessLevel.Public)
+    let i32 = IntType.getInt32()
+    let i64 = IntType.getInt64()
+    let initTy = FuncType.get([i64], i32)
+    let f = pkg.addFunction(FuncType.get([], UnitType.get()), "f_m", "f", "demo")
+    f.initBody()
+    let body = f.body.getOrThrow()
+    let builder = CHIRBuilder(InsertPosition.AtEnd(body.entryBlock))
+    let size = builder.createConstant(IntLiteral.get(i64, 2u64)).result
+    let initVal = builder.createConstant(IntLiteral.get(i32, 7u64)).result
+    let initFunc = builder.createConstant(NullLiteral.get(initTy)).result
+    let normal = body.appendBlock()
+    let err = body.appendBlock()
+    normal.appendExpr(Exit.create())
+    err.appendExpr(Exit.create())
+    let expr = builder.createTryVArrayBuilder(VArrayType.get(i32, 2), size, initVal, initFunc, normal, err)
+    let ok = expr.normalBranch == normal
+    println("prop_normalBranch: ${ok}")
+}
+```
+
+运行结果：
+
+```text
+prop_normalBranch: true
+```
+
+### prop size
+
+```cangjie
+public prop size: Value
+```
+
+功能：获取 VArray 的元素数量值。
+
+类型：[Value](#class-value)
+
+示例：
+
+<!-- verify -->
+```cangjie
+import stdx.chir.*
+
+main() {
+    let pkg = Package("demo", AccessLevel.Public)
+    let i32 = IntType.getInt32()
+    let i64 = IntType.getInt64()
+    let initTy = FuncType.get([i64], i32)
+    let f = pkg.addFunction(FuncType.get([], UnitType.get()), "f_m", "f", "demo")
+    f.initBody()
+    let body = f.body.getOrThrow()
+    let builder = CHIRBuilder(InsertPosition.AtEnd(body.entryBlock))
+    let size = builder.createConstant(IntLiteral.get(i64, 2u64)).result
+    let initVal = builder.createConstant(IntLiteral.get(i32, 7u64)).result
+    let initFunc = builder.createConstant(NullLiteral.get(initTy)).result
+    let normal = body.appendBlock()
+    let err = body.appendBlock()
+    normal.appendExpr(Exit.create())
+    err.appendExpr(Exit.create())
+    let expr = builder.createTryVArrayBuilder(VArrayType.get(i32, 2), size, initVal, initFunc, normal, err)
+    let ok = expr.size == size
+    println("prop_size: ${ok}")
+}
+```
+
+运行结果：
+
+```text
+prop_size: true
+```
+
+### static func create(Type, Value, Value, Value, Block, Block)
+
+```cangjie
+public static func create(
+    retTy: Type, size: Value, initVal: Value, initFunc: Value, normal: Block, err: Block
+): TryVArrayBuilder
+```
+
+功能：创建带正常分支和异常分支的 VArray 构建表达式。
+
+返回的表达式尚未插入基本块。使用 [Block.appendExpr](#func-appendexprexpression) 将其加入基本块。
+
+参数：
+
+- retTy: [Type](#class-type) - 结果的 [VArrayType](#class-varraytype)。
+- size: [Value](#class-value) - 元素数量值，应与结果类型的固定长度一致。
+- initVal: [Value](#class-value) - 按值初始化时使用的元素值；使用初始化函数时，传入以元素类型创建的 null 常量结果值。
+- initFunc: [Value](#class-value) - 初始化函数；按值初始化时，传入以初始化函数类型创建的 null 常量结果值。
+- normal: [Block](#class-block) - 正常分支目标基本块，应与异常分支属于同一函数的基本块组。
+- err: [Block](#class-block) - 异常分支目标基本块。
+
+返回值：
+
+- [TryVArrayBuilder](#class-tryvarraybuilder) - 带异常处理的 VArray 构建表达式。
+
+示例：
+
+<!-- verify -->
+```cangjie
+import stdx.chir.*
+
+main() {
+    let pkg = Package("demo", AccessLevel.Public)
+    let i32 = IntType.getInt32()
+    let i64 = IntType.getInt64()
+    let initTy = FuncType.get([i64], i32)
+    let f = pkg.addFunction(FuncType.get([], UnitType.get()), "f_m", "f", "demo")
+    f.initBody()
+    let body = f.body.getOrThrow()
+    let builder = CHIRBuilder(InsertPosition.AtEnd(body.entryBlock))
+    let size = builder.createConstant(IntLiteral.get(i64, 2u64)).result
+    let initVal = builder.createConstant(NullLiteral.get(i32)).result
+    let initFunc = pkg.addFunction(initTy, "init_m", "init", "demo")
+    let normal = body.appendBlock()
+    let err = body.appendBlock()
+    normal.appendExpr(Exit.create())
+    err.appendExpr(Exit.create())
+    let expr = TryVArrayBuilder.create(VArrayType.get(i32, 2), size, initVal, initFunc, normal, err)
+    body.entryBlock.appendExpr(expr)
+    let ok = expr.result.ty == VArrayType.get(i32, 2) &&
+        expr.normalBranch == normal &&
+        expr.errorBranch == err
+    println("static_create: ${ok}")
+}
+```
+
+运行结果：
+
+```text
+static_create: true
+```
+
+### operator func ==(TryVArrayBuilder)
+
+```cangjie
+public operator func ==(other: TryVArrayBuilder): Bool
+```
+
+功能：引用比较，判断两个 TryVArrayBuilder 是否为同一实例。
+
+参数：
+
+- other: [TryVArrayBuilder](#class-tryvarraybuilder) - 待比较的表达式。
+
+返回值：
+
+- Bool - 是否为同一引用。
+
+示例：
+
+<!-- verify -->
+```cangjie
+import stdx.chir.*
+
+main() {
+    let pkg = Package("demo", AccessLevel.Public)
+    let i32 = IntType.getInt32()
+    let i64 = IntType.getInt64()
+    let initTy = FuncType.get([i64], i32)
+    let f = pkg.addFunction(FuncType.get([], UnitType.get()), "f_m", "f", "demo")
+    f.initBody()
+    let body = f.body.getOrThrow()
+    let builder = CHIRBuilder(InsertPosition.AtEnd(body.entryBlock))
+    let size = builder.createConstant(IntLiteral.get(i64, 2u64)).result
+    let initVal = builder.createConstant(IntLiteral.get(i32, 7u64)).result
+    let initFunc = builder.createConstant(NullLiteral.get(initTy)).result
+    let normal = body.appendBlock()
+    let err = body.appendBlock()
+    normal.appendExpr(Exit.create())
+    err.appendExpr(Exit.create())
+    let expr = builder.createTryVArrayBuilder(VArrayType.get(i32, 2), size, initVal, initFunc, normal, err)
+    let ok = expr == expr
+    println("op_eq_TryVArrayBuilder: ${ok}")
+}
+```
+
+运行结果：
+
+```text
+op_eq_TryVArrayBuilder: true
+```
+
+## class VArrayBuilder
+
+```cangjie
+public class VArrayBuilder <: Expression & Equatable<VArrayBuilder> {}
+```
+
+功能：表示 VArray 构建表达式。
+
+支持按值重复初始化和按函数初始化。未使用的初始化参数必须是表示 null 的 [Constant](#class-constant) 的结果值，可通过 [CHIRBuilder](#class-chirbuilder) 的 [createConstant](#func-createconstantliteralvalue) 方法和 [NullLiteral](#class-nullliteral) 构造。
+
+父类型：
+
+- [Expression](#class-expression)
+- Equatable\<VArrayBuilder>
+
+### prop initFunc
+
+```cangjie
+public prop initFunc: Value
+```
+
+功能：获取初始化函数。按值初始化时，该属性为表示 null 的 [Constant](#class-constant) 的结果值，其类型为初始化函数类型。
+
+类型：[Value](#class-value)
+
+示例：
+
+<!-- verify -->
+```cangjie
+import stdx.chir.*
+
+main() {
+    let pkg = Package("demo", AccessLevel.Public)
+    let i32 = IntType.getInt32()
+    let i64 = IntType.getInt64()
+    let initTy = FuncType.get([i64], i32)
+    let f = pkg.addFunction(FuncType.get([], UnitType.get()), "f_m", "f", "demo")
+    f.initBody()
+    let body = f.body.getOrThrow()
+    let builder = CHIRBuilder(InsertPosition.AtEnd(body.entryBlock))
+    let size = builder.createConstant(IntLiteral.get(i64, 2u64)).result
+    let initVal = builder.createConstant(NullLiteral.get(i32)).result
+    let initFunc = pkg.addFunction(initTy, "init_m", "init", "demo")
+    let expr = builder.createVArrayBuilder(VArrayType.get(i32, 2), size, initVal, initFunc)
+    let ok = expr.initFunc == initFunc
+    println("prop_initFunc: ${ok}")
+}
+```
+
+运行结果：
+
+```text
+prop_initFunc: true
+```
+
+### prop initVal
+
+```cangjie
+public prop initVal: Value
+```
+
+功能：获取按值初始化时使用的元素值。使用初始化函数时，该属性为表示 null 的 [Constant](#class-constant) 的结果值，其类型为数组元素类型。
+
+类型：[Value](#class-value)
+
+示例：
+
+<!-- verify -->
+```cangjie
+import stdx.chir.*
+
+main() {
+    let pkg = Package("demo", AccessLevel.Public)
+    let i32 = IntType.getInt32()
+    let i64 = IntType.getInt64()
+    let initTy = FuncType.get([i64], i32)
+    let f = pkg.addFunction(FuncType.get([], UnitType.get()), "f_m", "f", "demo")
+    f.initBody()
+    let body = f.body.getOrThrow()
+    let builder = CHIRBuilder(InsertPosition.AtEnd(body.entryBlock))
+    let size = builder.createConstant(IntLiteral.get(i64, 2u64)).result
+    let initVal = builder.createConstant(IntLiteral.get(i32, 7u64)).result
+    let initFunc = builder.createConstant(NullLiteral.get(initTy)).result
+    let expr = builder.createVArrayBuilder(VArrayType.get(i32, 2), size, initVal, initFunc)
+    let ok = expr.initVal == initVal
+    println("prop_initVal: ${ok}")
+}
+```
+
+运行结果：
+
+```text
+prop_initVal: true
+```
+
+### prop size
+
+```cangjie
+public prop size: Value
+```
+
+功能：获取 VArray 的元素数量值。
+
+类型：[Value](#class-value)
+
+示例：
+
+<!-- verify -->
+```cangjie
+import stdx.chir.*
+
+main() {
+    let pkg = Package("demo", AccessLevel.Public)
+    let i32 = IntType.getInt32()
+    let i64 = IntType.getInt64()
+    let initTy = FuncType.get([i64], i32)
+    let f = pkg.addFunction(FuncType.get([], UnitType.get()), "f_m", "f", "demo")
+    f.initBody()
+    let body = f.body.getOrThrow()
+    let builder = CHIRBuilder(InsertPosition.AtEnd(body.entryBlock))
+    let size = builder.createConstant(IntLiteral.get(i64, 2u64)).result
+    let initVal = builder.createConstant(IntLiteral.get(i32, 7u64)).result
+    let initFunc = builder.createConstant(NullLiteral.get(initTy)).result
+    let expr = builder.createVArrayBuilder(VArrayType.get(i32, 2), size, initVal, initFunc)
+    let ok = expr.size == size
+    println("prop_size: ${ok}")
+}
+```
+
+运行结果：
+
+```text
+prop_size: true
+```
+
+### static func create(Type, Value, Value, Value)
+
+```cangjie
+public static func create(retTy: Type, size: Value, initVal: Value, initFunc: Value): VArrayBuilder
+```
+
+功能：创建 VArray 构建表达式。
+
+返回的表达式尚未插入基本块。使用 [Block.appendExpr](#func-appendexprexpression) 将其加入基本块。
+
+参数：
+
+- retTy: [Type](#class-type) - 结果的 [VArrayType](#class-varraytype)。
+- size: [Value](#class-value) - 元素数量值，应与结果类型的固定长度一致。
+- initVal: [Value](#class-value) - 按值初始化时使用的元素值；使用初始化函数时，传入以元素类型创建的 null 常量结果值。
+- initFunc: [Value](#class-value) - 初始化函数；按值初始化时，传入以初始化函数类型创建的 null 常量结果值。
+
+返回值：
+
+- [VArrayBuilder](#class-varraybuilder) - VArray 构建表达式。
+
+示例：
+
+<!-- verify -->
+```cangjie
+import stdx.chir.*
+
+main() {
+    let pkg = Package("demo", AccessLevel.Public)
+    let i32 = IntType.getInt32()
+    let i64 = IntType.getInt64()
+    let initTy = FuncType.get([i64], i32)
+    let f = pkg.addFunction(FuncType.get([], UnitType.get()), "f_m", "f", "demo")
+    f.initBody()
+    let body = f.body.getOrThrow()
+    let builder = CHIRBuilder(InsertPosition.AtEnd(body.entryBlock))
+    let size = builder.createConstant(IntLiteral.get(i64, 2u64)).result
+    let initVal = builder.createConstant(IntLiteral.get(i32, 7u64)).result
+    let initFunc = builder.createConstant(NullLiteral.get(initTy)).result
+    let expr = VArrayBuilder.create(VArrayType.get(i32, 2), size, initVal, initFunc)
+    body.entryBlock.appendExpr(expr)
+    let ok = expr.result.ty == VArrayType.get(i32, 2)
+    println("static_create: ${ok}")
 }
 ```
 
@@ -22766,7 +23246,7 @@ public operator func ==(other: VArrayBuilder): Bool
 
 参数：
 
-- other: VArrayBuilder - 另一 VArray 构建器表达式。
+- other: [VArrayBuilder](#class-varraybuilder) - 待比较的表达式。
 
 返回值：
 
@@ -22780,13 +23260,19 @@ import stdx.chir.*
 
 main() {
     let pkg = Package("demo", AccessLevel.Public)
-    let f = pkg.addFunction(FuncType.get([IntType.getInt32(), IntType.getInt32(), FuncType.get([IntType.getInt32()], IntType.getInt32())], VArrayType.get(IntType.getInt32(), 5)), "f_m", "f", "demo")
+    let i32 = IntType.getInt32()
+    let i64 = IntType.getInt64()
+    let initTy = FuncType.get([i64], i32)
+    let f = pkg.addFunction(FuncType.get([], UnitType.get()), "f_m", "f", "demo")
     f.initBody()
-    let sizeVal = f.parameters[0]
-    let initVal = f.parameters[1]
-    let initFunc = f.parameters[2]
-    let builder = VArrayBuilder.create(VArrayType.get(IntType.getInt32(), 5), sizeVal, initVal, initFunc)
-    println("op_eq_VArrayBuilder: ${builder == builder}")
+    let body = f.body.getOrThrow()
+    let builder = CHIRBuilder(InsertPosition.AtEnd(body.entryBlock))
+    let size = builder.createConstant(IntLiteral.get(i64, 2u64)).result
+    let initVal = builder.createConstant(IntLiteral.get(i32, 7u64)).result
+    let initFunc = builder.createConstant(NullLiteral.get(initTy)).result
+    let expr = builder.createVArrayBuilder(VArrayType.get(i32, 2), size, initVal, initFunc)
+    let ok = expr == expr
+    println("op_eq_VArrayBuilder: ${ok}")
 }
 ```
 
@@ -26071,6 +26557,69 @@ main() {
 createTryUnaryNeg: true
 ```
 
+### func createTryVArrayBuilder(Type, Value, Value, Value, Block, Block)
+
+```cangjie
+public func createTryVArrayBuilder(
+    retTy: Type, size: Value, initVal: Value, initFunc: Value, normal: Block, err: Block
+): TryVArrayBuilder
+```
+
+功能：在当前插入位置创建并插入带正常分支和异常分支的 VArray 构建表达式，随后推进插入位置。
+
+两个目标块应属于当前插入块所在函数的基本块组。插入终结指令时会登记对应的前驱关系。
+
+参数：
+
+- retTy: [Type](#class-type) - 结果的 [VArrayType](#class-varraytype)。
+- size: [Value](#class-value) - 元素数量值，应与结果类型的固定长度一致。
+- initVal: [Value](#class-value) - 按值初始化时使用的元素值；使用初始化函数时，传入以元素类型创建的 null 常量结果值。
+- initFunc: [Value](#class-value) - 初始化函数；按值初始化时，传入以初始化函数类型创建的 null 常量结果值。
+- normal: [Block](#class-block) - 正常分支目标基本块，应与异常分支属于同一函数的基本块组。
+- err: [Block](#class-block) - 异常分支目标基本块。
+
+返回值：
+
+- [TryVArrayBuilder](#class-tryvarraybuilder) - 带异常处理的 VArray 构建表达式。
+
+示例：
+
+<!-- verify -->
+```cangjie
+import stdx.chir.*
+
+main() {
+    let pkg = Package("demo", AccessLevel.Public)
+    let i32 = IntType.getInt32()
+    let i64 = IntType.getInt64()
+    let initTy = FuncType.get([i64], i32)
+    let f = pkg.addFunction(FuncType.get([], UnitType.get()), "f_m", "f", "demo")
+    f.initBody()
+    let body = f.body.getOrThrow()
+    let builder = CHIRBuilder(InsertPosition.AtEnd(body.entryBlock))
+    let size = builder.createConstant(IntLiteral.get(i64, 2u64)).result
+    let initVal = builder.createConstant(NullLiteral.get(i32)).result
+    let initFunc = pkg.addFunction(initTy, "init_m", "init", "demo")
+    let normal = body.appendBlock()
+    let err = body.appendBlock()
+    normal.appendExpr(Exit.create())
+    err.appendExpr(Exit.create())
+    let expr = builder.createTryVArrayBuilder(VArrayType.get(i32, 2), size, initVal, initFunc, normal, err)
+    let ok = expr.result.ty == VArrayType.get(i32, 2) &&
+        expr.normalBranch == normal &&
+        expr.errorBranch == err &&
+        normal.predecessors.size == 1 &&
+        normal.predecessors[0] == body.entryBlock
+    println("createTryVArrayBuilder: ${ok}")
+}
+```
+
+运行结果：
+
+```text
+createTryVArrayBuilder: true
+```
+
 ### func createTuple(Array\<Value>)
 
 ```cangjie
@@ -26359,18 +26908,18 @@ createVArray: true
 public func createVArrayBuilder(retTy: Type, size: Value, initVal: Value, initFunc: Value): VArrayBuilder
 ```
 
-功能：创建 VArray 构建器表达式。
+功能：在当前插入位置创建并插入 VArray 构建表达式，随后推进插入位置。
 
 参数：
 
-- retTy: Type - 返回类型。
-- size: Value - 数组大小值。
-- initVal: Value - 初始化值。
-- initFunc: Value - 初始化函数值。
+- retTy: [Type](#class-type) - 结果的 [VArrayType](#class-varraytype)。
+- size: [Value](#class-value) - 元素数量值，应与结果类型的固定长度一致。
+- initVal: [Value](#class-value) - 按值初始化时使用的元素值；使用初始化函数时，传入以元素类型创建的 null 常量结果值。
+- initFunc: [Value](#class-value) - 初始化函数；按值初始化时，传入以初始化函数类型创建的 null 常量结果值。
 
 返回值：
 
-- [VArrayBuilder](#class-varraybuilder) - VArray 构建器表达式。
+- [VArrayBuilder](#class-varraybuilder) - VArray 构建表达式。
 
 示例：
 
@@ -26380,13 +26929,19 @@ import stdx.chir.*
 
 main() {
     let pkg = Package("demo", AccessLevel.Public)
-    let initF = pkg.addFunction(FuncType.get([IntType.getInt32()], IntType.getInt32()), "init_m", "init", "demo")
+    let i32 = IntType.getInt32()
+    let i64 = IntType.getInt64()
+    let initTy = FuncType.get([i64], i32)
     let f = pkg.addFunction(FuncType.get([], UnitType.get()), "f_m", "f", "demo")
     f.initBody()
-    let block = f.body.getOrThrow().entryBlock
-    let builder = CHIRBuilder(InsertPosition.AtEnd(block))
-    let expr = builder.createVArrayBuilder(IntType.getInt32(), IntLiteral.get(IntType.getInt64(), 5), IntLiteral.get(IntType.getInt32(), 0), initF)
-    println("createVArrayBuilder: ${expr.toString().size > 0}")
+    let body = f.body.getOrThrow()
+    let builder = CHIRBuilder(InsertPosition.AtEnd(body.entryBlock))
+    let size = builder.createConstant(IntLiteral.get(i64, 2u64)).result
+    let initVal = builder.createConstant(IntLiteral.get(i32, 7u64)).result
+    let initFunc = builder.createConstant(NullLiteral.get(initTy)).result
+    let expr = builder.createVArrayBuilder(VArrayType.get(i32, 2), size, initVal, initFunc)
+    let ok = expr.result.ty == VArrayType.get(i32, 2)
+    println("createVArrayBuilder: ${ok}")
 }
 ```
 

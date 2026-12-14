@@ -946,6 +946,7 @@ class CHIRDeserializerImpl {
             case CHIRFormat_CHIRExprKind.CHIRExprKind_TRYNUMERICCAST => ExprKind.TryNumericCast
             case CHIRFormat_CHIRExprKind.CHIRExprKind_TRYALLOCATE => ExprKind.TryAllocate
             case CHIRFormat_CHIRExprKind.CHIRExprKind_TRYRAWARRAYALLOCATE => ExprKind.TryRawArrayAllocate
+            case CHIRFormat_CHIRExprKind.CHIRExprKind_TRYVARRAYBUILDER => ExprKind.TryVArrayBuilder
             case CHIRFormat_CHIRExprKind.CHIRExprKind_TRYNEG => ExprKind.TryNeg
             case CHIRFormat_CHIRExprKind.CHIRExprKind_TRYADD => ExprKind.TryAdd
             case CHIRFormat_CHIRExprKind.CHIRExprKind_TRYSUB => ExprKind.TrySub
@@ -1472,13 +1473,37 @@ class CHIRDeserializerImpl {
                 UnboxToRef(getValue(operands[0]))
             case ExprKind.UnboxToValue =>
                 UnboxToValue(getValue(operands[0]))
-            case ExprKind.VArrayBuilder =>
-                VArrayBuilder(getValue(operands[0]), getValue(operands[1]), getValue(operands[2]))
+            case ExprKind.VArrayBuilder | ExprKind.TryVArrayBuilder =>
+                let expected = if (kind == ExprKind.TryVArrayBuilder) {
+                    TryVArrayBuilder.ERROR_BRANCH_INDEX + 1
+                } else {
+                    VArrayBuilder.NORMAL_OPERAND_COUNT
+                }
+                if (operands.size != expected) {
+                    throw CHIRException("Invalid ${kind.toString()} operand count: ${operands.size}, expected ${expected}.")
+                }
+                let size = getValue(operands[VArrayBuilder.SIZE_INDEX])
+                let initVal = getValue(operands[VArrayBuilder.INIT_VAL_INDEX])
+                let initFunc = getValue(operands[VArrayBuilder.INIT_FUNC_INDEX])
+                if (kind == ExprKind.TryVArrayBuilder) {
+                    let normal = getVArrayBuilderBranch(operands[TryVArrayBuilder.NORMAL_BRANCH_INDEX], "normal")
+                    let err = getVArrayBuilderBranch(operands[TryVArrayBuilder.ERROR_BRANCH_INDEX], "error")
+                    TryVArrayBuilder(size, initVal, initFunc, normal, err)
+                } else {
+                    VArrayBuilder(size, initVal, initFunc)
+                }
             case ExprKind.VArrayExpr =>
                 VArrayExpr(collectArrayList<Value>(getValue(operands)))
             case _ => throw CHIRException("Unsupported expression kind '${kind.toString()}'.")
         }
         return expr
+    }
+
+    private func getVArrayBuilderBranch(id: UInt32, branch: String): Block {
+        if (let Some(block) <- (getValue(id) as Block)) {
+            return block
+        }
+        throw CHIRException("TryVArrayBuilder ${branch} branch operand '${id}' is not a block.")
     }
 
     private func deserializeAllocateBase(exprFormat: CHIRFormat_AllocateBase): Expression {

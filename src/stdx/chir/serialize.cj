@@ -717,6 +717,7 @@ class CHIRSerializerImpl {
             case ExprKind.TryNumericCast => CHIRFormat_CHIRExprKind.CHIRExprKind_TRYNUMERICCAST
             case ExprKind.TryAllocate => CHIRFormat_CHIRExprKind.CHIRExprKind_TRYALLOCATE
             case ExprKind.TryRawArrayAllocate => CHIRFormat_CHIRExprKind.CHIRExprKind_TRYRAWARRAYALLOCATE
+            case ExprKind.TryVArrayBuilder => CHIRFormat_CHIRExprKind.CHIRExprKind_TRYVARRAYBUILDER
             case ExprKind.TryNeg => CHIRFormat_CHIRExprKind.CHIRExprKind_TRYNEG
             case ExprKind.TryAdd => CHIRFormat_CHIRExprKind.CHIRExprKind_TRYADD
             case ExprKind.TrySub => CHIRFormat_CHIRExprKind.CHIRExprKind_TRYSUB

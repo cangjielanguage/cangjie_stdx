@@ -4,6 +4,12 @@
 >
 > Under active development; functionality is not yet complete.
 
+This version requires a compiler SDK containing the compiler#1487 fix for
+`TryVArrayBuilder`, provided by [cangjie_compiler !2542](https://gitcode.com/Cangjie/cangjie_compiler/merge_requests/2542).
+Build and install the matching SDK before building `stdx.chir`; configuration checks
+its schema and attribute bits. `TryVArrayBuilder` is appended to the serialized enum,
+preserving the numeric values of existing expressions.
+
 ## Overview
 
 The **chir** (Cangjie High-level IR) package provides the type system and CHIR declaration model, including:
@@ -133,6 +139,7 @@ The **chir** (Cangjie High-level IR) package provides the type system and CHIR d
 | [TryRawArrayAllocate](./chir_package_api/chir_package_classes.md#class-tryrawarrayallocate) | Raw array allocation expression with exception handling. |
 | [TrySpawn](./chir_package_api/chir_package_classes.md#class-tryspawn) | Concurrent Spawn expression with exception handling. |
 | [TryUnaryExpression](./chir_package_api/chir_package_classes.md#class-tryunaryexpression) | Unary operation expression with exception handling. |
+| [TryVArrayBuilder](./chir_package_api/chir_package_classes.md#class-tryvarraybuilder) | VArray construction expression with exception handling. |
 | [Tuple](./chir_package_api/chir_package_classes.md#class-tuple) | Tuple construction expression. |
 | [TupleType](./chir_package_api/chir_package_classes.md#class-tupletype) | Tuple type. |
 | [Type](./chir_package_api/chir_package_classes.md#class-type) | Sealed abstract base for all types, with `isXxx` type-checking methods. |
