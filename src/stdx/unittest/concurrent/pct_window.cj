@@ -12,10 +12,9 @@ import std.collection.ArrayList
 
 /**
  * Configuration of one PCT window: the exploration parameters and the
- * optional replay plan. The seed fully determines the explored schedule
- * of a deterministic program (every scheduling draw — priority ranks,
- * PCP fire/victim, dynamic-child ranks — comes from the coordinator's
- * `Random(seed)`).
+ * optional replay plan. The seed fully determines the schedule of a
+ * deterministic program: every scheduling draw (priority ranks, PCP
+ * fire/victim, dynamic-child ranks) comes from `Random(seed)`.
  */
 internal struct PctWindowConfig {
     internal PctWindowConfig(
@@ -27,17 +26,14 @@ internal struct PctWindowConfig {
         internal let pcpFireProb!: Float64 = 0.05,
         /** Grid-poll run that triggers fair scheduling. */
         internal let starvationThreshold!: UInt64 = 10_000u64,
-        /** A previously recorded schedule to replay instead of
-         *  exploring a fresh one. */
+        /** A recorded schedule replayed instead of exploring a fresh one. */
         internal let replaySchedule!: ?PCTSchedule = None,
-        /** Per-schedule bound on voluntary (op-boundary/grid)
-         *  preemption switches; -1 (default) is unbounded. The PCP
-         *  budget bounds priority-change *fires* — one fired PCP can
-         *  cascade into several preemptions — while this bounds the
-         *  switches themselves. Forced transfers (park/wait handoffs)
-         *  and fair-mode anti-starvation yields never count against
-         *  it (liveness), and replays reproduce the recorded schedule
-         *  verbatim (the count is schedule-stable). */
+        /** Per-schedule bound on voluntary (op-boundary/grid) preemption
+         *  switches; -1 (default) is unbounded. The PCP budget bounds
+         *  priority-change *fires* (one fired PCP can cascade into several
+         *  preemptions); this bounds the switches themselves. Forced
+         *  transfers (park/wait handoffs) and anti-starvation yields never
+         *  count against it, so liveness and replays are unaffected. */
         internal let switchBound!: Int64 = -1
     ) {}
 }
@@ -56,47 +52,26 @@ internal struct PctWindowReport {
         internal let deadlocked!: Bool,
         /** The first deadlock-abort message, when one occurred. */
         internal let deadlockDetail!: ?String,
-        /** The first actor-level exception (deadlock aborts excluded), in
-         *  actor order — `None` when every actor completed normally. It
-         *  fails the whole iteration (the stress path's failure
-         *  semantics — see the runners); the Error family, a hierarchy
-         *  disjoint from Exception in Cangjie, surfaces here as a
-         *  descriptive wrapper (see the drain's Error clause in
-         *  `runWindowInternal`). */
+        /** The first actor-level exception in actor order (deadlock aborts
+         *  excluded), `None` when every actor completed normally; it fails
+         *  the whole iteration. An Error surfaces here as a wrapper. */
         internal let firstException!: ?Exception
     ) {}
 }
 
 /**
- * Run one multi-actor PCT window: the scheduling harness that drives a
- * set of actors under the PCT token protocol, with a scheduling decision
- * (`pollSelf`) between every pair of consecutive operations of an actor.
+ * Runs one PCT window: the actors run under the PCT token protocol with
+ * a scheduling decision (`pollSelf`) between consecutive operations.
  *
- * Each element of `actors` is one initial actor's operation sequence, as
- * plain closures: the window invokes them one at a time on the actor's
- * own thread, inserting the operation-boundary scheduling point before
- * each — everything the operations do internally (recording results into
- * captured structures, invoking user code) is the caller's business and
- * invisible to the harness. Actors are spawned as full dynamic children
- * in array order (initial actor i takes slot i; the window waits for
- * each registration before the next spawn, so the recorded `Spawn` order
- * is deterministic and replayable). User-invoked `spawn`s inside an
- * operation run as unmanaged threads and never register — invisible to
- * the scheduler (see the README, "User-spawned threads"); the window
- * drains its registered actors only.
+ * Each recorder (`ActorRecorder`) is one initial actor, spawned as a
+ * dynamic child in recorder order; the window waits for each
+ * registration before the next spawn, so the recorded `Spawn` order is
+ * deterministic and replayable. User-invoked `spawn`s run as unmanaged
+ * threads, never register, and are not drained.
  *
- * The window reuses the coordinator's full lifecycle: activation guards
- * the `--cj-pct` compilation contract and the single-active-window
- * invariant; a wait-for cycle aborts the iteration (every actor
- * unwinds through `PctDeadlockError`, reported as `deadlocked` — the
- * diagnosis, not a crash); `buildSchedule` fails loudly on protocol
- * violations.
- *
- * Throws on framework misuse only (uninstrumented binary, a leaked
- * previous window, a non-replayable replay schedule, protocol
- * violations) — operation failures never throw here, they travel in
- * `firstException` and fail the iteration. The binary must be compiled with `--cj-pct`; code
- * running outside any window is unmanaged, as in uninstrumented builds.
+ * Throws on framework misuse only (the @throws cases); operation
+ * failures travel in `firstException`. The binary must be compiled with
+ * `--cj-pct`; outside any window, code runs unmanaged.
  *
  * @throws Exception when the replay schedule cannot be loaded (schedules
  * containing Resume events or marked deadlocked are not replayable).
@@ -104,13 +79,13 @@ internal struct PctWindowReport {
  * the binary is not compiled with `--cj-pct`, a previous iteration is
  * still active, or a PCT protocol violation (see `runWindowInternal`).
  */
-internal func runPctWindow(
+internal func runPctWindow<S>(
     config!: PctWindowConfig,
-    actors!: Array<Array<() -> Unit>>
+    runner!: ScenarioRunner<S>
 ): PctWindowReport {
     let coord = PctCoordinator(
         seed: config.seed,
-        actorCount: actors.size,
+        actorCount: runner.actorList().size,
         pcpBudget: config.pcpBudget,
         pcpFireProb: config.pcpFireProb,
         starvationThreshold: config.starvationThreshold,
@@ -125,80 +100,62 @@ internal func runPctWindow(
                 "out-of-range actor slot — is rejected)")
         }
     }
-    return runWindowInternal(coord, actors)
+    return runWindowInternal(coord, runner)
 }
 
 /**
- * One initial actor's thread body (the spawn closure runWindowInternal
- * starts each initial actor on): the registration, the op loop with a
- * scheduling decision before every operation, and the exit — each
- * coordinator call routed through pctRoute (suppression + one engine
- * region + the failure policy per call; the parks inside the bodies own
- * their drains, so the region composes across them).
+ * One initial actor's thread body; every coordinator call goes through
+ * pctRoute (suppression, one engine region, the failure policy per call);
+ * the op-loop machinery between calls is unsuppressed.
  *
  * COMPLETION INVARIANT: childExit(None, ...) runs in the body's finally,
- * BEFORE the actor's future completes (Future.execute's epilogue —
- * result set, notifyAll — runs after the closure returns). The joiner
- * flip the Some route would perform is skipped here because an initial
- * actor's future never escapes the window (the futures list is local to
- * the driver), so no actor can mediated-join it.
+ * BEFORE the actor's future completes (Future.execute's epilogue — result
+ * set, notifyAll — runs after the closure returns). The None route skips
+ * the joiner flip: an initial actor's future never escapes the window,
+ * so no actor can mediated-join it.
  *
- * A recorded registration failure rethrows here (S-08): the child must
- * not fall through unregistered — unmanaged code would run unscheduled
- * (a vacuum window) and could hang the drain — so the failure rides the
- * spawn's future.
- *
- * mtrace note: suppression is per-call now (each route brackets its own
- * coordinator traffic); the op-loop machinery between calls is
- * unsuppressed — a change from the old region-spanning bracket (which
- * suppressed everything but the op bodies), to revisit at
- * mtrace-integration time.
+ * The registration runs INSIDE the try: a cycle-abort wave reaching the
+ * registration park throws PctDeadlockError out of childEnter, and the
+ * finally's childExit must still run (its abort branch marks the slot
+ * Finished). With the registration outside, the claimed slot would stay
+ * Gated and drainActors' allFinished wait would hang an aborted iteration.
  */
-private func runInitialActor(coord: PctCoordinator, actorOps: Array<() -> Unit>): Unit {
-    let registered = pctRoute(coord, { => coord.childEnter(None, Thread.currentThread.id) })
-    if (registered.isNone()) {
-        // S-08: the recorded registration failure must not fall through
-        // unregistered — rethrow it so the spawn's future carries it.
-        let failure = coord.recordedFailure() ?? Exception("PCT child registration failed.")
-        throw failure
-    }
+private func runInitialActor<S>(coord: PctCoordinator, rec: ActorRecorder<S>): Unit {
     try {
-        for (op in actorOps) {
+        if (pctRoute(coord, { => coord.childEnter(None, Thread.currentThread.id) }).isNone()) {
+            // S-08: the recorded registration failure must not fall
+            // through unregistered — rethrow it so the spawn's future
+            // carries it (childExit in the finally no-ops for the
+            // never-registered tid).
+            let failure = coord.recordedFailure() ?? Exception("PCT child registration failed.")
+            throw failure
+        }
+        for (i in 0..rec.opCount()) {
             // PCT decision point between operations: the primary
             // in-actor switch position (optimized builds elide safepoint
             // polls through inlining).
             pctRoute(coord, { => coord.pollSelf() })
-            op()
+            rec.invokeOp(i)
         }
     } finally {
         pctRoute(coord, { => coord.childExit(None, Thread.currentThread.id) })
-        // The drain signal always fires — including when the exit's
-        // region recorded a failure (the route returned None) — because
-        // it runs AFTER the route, outside any engine region (the
-        // drainActors handshake is drainMonitor -> engine; a signal
-        // under the engine would invert it).
+        // Always fires, even when the exit's region recorded a failure
+        // (the route returned None): it runs AFTER the route, outside any
+        // engine region — the drainActors handshake is drainMonitor ->
+        // engine, and a signal under the engine would invert it.
         coord.signalDrain()
     }
 }
 
 /**
- * The shared window lifecycle (runPctWindow's body after coordinator
- * construction): activation, the sequential initial-actor spawn loop
- * (the deterministic Spawn order), the future drain with deadlock
- * classification, the registered-actor drain, and the schedule snapshot.
- * The DPOR driver (dpor_report.cj) reuses this with its own coordinator
- * (a DporScheduler injected through the scheduler factory).
- */
-/**
- * The shared window lifecycle (runPctWindow's body after coordinator
- * construction); the DPOR driver reuses it with its own coordinator —
- * see runPctWindow for the full contract.
+ * The shared window lifecycle (runPctWindow's body after the coordinator
+ * construction), reused by the DPOR engine with its own coordinator.
  *
  * @throws Exception when activation fails: the binary is not compiled
  * with `--cj-pct` (code -1), a previous iteration is still active after a
  * leak (code -3), or another activation error code is reported.
  */
-internal func runWindowInternal(coord: PctCoordinator, actors: Array<Array<() -> Unit>>): PctWindowReport { // cjlint-ignore !G.FUN.01 single cohesive lifecycle over the length budget: install → spawn → drain → report, every exit path dropping the active-window reference — further splits would scatter that invariant
+internal func runWindowInternal<S>(coord: PctCoordinator, runner: ScenarioRunner<S>): PctWindowReport { // cjlint-ignore !G.FUN.01 single cohesive lifecycle over the length budget: install → spawn → drain → report, every exit path dropping the active-window reference — further splits would scatter that invariant
     // activate() guards the --cj-pct compilation contract and the
     // single-active-window invariant; the dispatch functions route
     // through the active-window reference set below.
@@ -216,24 +173,15 @@ internal func runWindowInternal(coord: PctCoordinator, actors: Array<Array<() ->
         }
         throw Exception("PCT activation failed with code ${activateRet}.")
     }
-    // The active-window span: everything from the reference install to
-    // the return runs inside one try/finally, so the finally drops the
-    // active-window reference on every exit path — the return, a
-    // spawn/registration failure, a drain failure, a buildSchedule
-    // protocol failure; otherwise every later window fails activation
-    // with "a previous iteration is still active". The clear is OWNED:
-    // only a window whose install succeeded may clear, so a concurrent
-    // loser's unwinding never wipes the winner's just-installed
-    // reference (the winner's dispatches would then absorb into a
-    // near-empty "passing" schedule).
+    // One try/finally spans the install to the return, so every exit path
+    // drops the active-window reference (otherwise every later window fails
+    // activation with "still active"). The clear is OWNERSHIP-GATED: only
+    // a window whose install succeeded may clear, so a concurrent loser
+    // never wipes the winner's just-installed reference.
     var installed = false // cjlint-ignore !G.VAR.02 set after the install inside the try, read by the finally: the declaration must span both so the clear stays ownership-gated
     try {
-        // The authoritative single-active-window install, serialized on
-        // the iteration guard: activate()'s -3 check above is advisory
-        // (a concurrent run can slip between it and this install), but
-        // this one cannot race — the loser fails loudly here, and its
-        // finally leaves the winner's reference in place, instead of
-        // silently overwriting it.
+        // The authoritative install, serialized on the iteration guard:
+        // activate()'s -3 check above is advisory; the loser fails here.
         let installRet = pctInstallCurrentIteration(coord)
         if (installRet != 0) {
             throw Exception("PCT activation failed: a previous iteration is still active " +
@@ -242,38 +190,27 @@ internal func runWindowInternal(coord: PctCoordinator, actors: Array<Array<() ->
         }
         installed = true
 
-        // Initial actors: full dynamic children through this registration
-        // route. The window's own spawn sites carry no compiler
-        // instrumentation (this package is precompiled WITHOUT --cj-pct —
-        // the compilation-boundary invariant), but the window owns these
-        // call sites: childEnter(None, ...) registers each spawned thread as
-        // an actor unconditionally, and the window waits for each
-        // registration before the next spawn, so registration order — and
-        // with it the recorded Spawn order and the slot order — is this
-        // sequential spawn order (initial actor i takes slot i). The
-        // spawned thread's body is runInitialActor above.
+        // Initial actors as dynamic children (actor i takes slot i). This
+        // package is precompiled WITHOUT --cj-pct, so its spawn sites carry
+        // no instrumentation and childEnter registers each unconditionally.
         let futures = ArrayList<Future<Unit>>()
-        for (actorOps in actors) {
+        let actors = runner.actorList()
+        for (rec in actors) {
             futures.add(spawn {
-                runInitialActor(coord, actorOps)
+                runInitialActor(coord, rec)
             })
-            // Token-free (the child parks at its registration gate), so this
-            // wait cannot deadlock; the bound covers thread-start failures.
-            // Not routed: the registrar's bounded waits must run without
-            // the engine lock (see awaitRegisteredActors).
+            // Token-free: the child parks at its registration gate, so this
+            // bounded wait (it covers thread-start failures) cannot deadlock.
+            // Not routed: it must run without the engine lock (see
+            // awaitRegisteredActors).
             coord.awaitRegisteredActors(futures.size)
         }
         pctRoute(coord, { => coord.releaseFirst() })
 
-        // Drain all futures (every actor completes: the token keeps flowing
-        // through childExit in each actor's finally — or, on a cycle
-        // abort, every actor unwinds on the PctDeadlockError the coordinator
-        // entries throw, so the futures resolve anyway and the drain
-        // completes instead of hanging). Deadlock aborts are classified
-        // into the report's verdict; the first other failure — exception
-        // or Error — is kept window-level as the iteration's failure (the
-        // stress path's semantics: the whole iteration fails on it, no
-        // per-actor partial state).
+        // The drain never hangs: the token keeps flowing through childExit
+        // in each actor's finally, or on a cycle abort every actor unwinds
+        // on PctDeadlockError. A deadlock abort becomes the report's
+        // verdict; the first other failure becomes the iteration's failure.
         var deadlocked = false
         var deadlockDetail: ?String = None
         var firstException: ?Exception = None
@@ -282,9 +219,7 @@ internal func runWindowInternal(coord: PctCoordinator, actors: Array<Array<() ->
                 let _ = futures[i].get()
             } catch (e: Exception) {
                 if (e is PctDeadlockError) {
-                    // A proven wait-for cycle aborted the iteration: this is
-                    // the diagnosis, not a crash — keep the first message as
-                    // the report's deadlock detail.
+                    // A proven wait-for cycle: a diagnosis, not a crash.
                     if (!deadlocked) {
                         deadlockDetail = Some(e.message)
                     }
@@ -293,25 +228,19 @@ internal func runWindowInternal(coord: PctCoordinator, actors: Array<Array<() ->
                     firstException = Some(e)
                 }
             } catch (e: Error) {
-                // The Error family (StackOverflowError, InternalError, OOM —
-                // a separate type hierarchy from Exception in Cangjie, so the
-                // op-result capture via execResultOf never sees it) escapes
-                // the actor's op wrappers and rejects the future. The stress
-                // path brackets this family at every dispatch point
-                // (runIteration's Error clause); the drain gets the same
-                // bracket: the Error becomes the iteration's failure and
-                // the drain continues — without it, the raw Error would unwind
-                // the drain thread (the token granter), leak every
-                // still-parked actor, and surface as an unclassified abort.
+                // An Error (StackOverflowError, InternalError, OOM — a
+                // hierarchy disjoint from Exception, invisible to the
+                // op-result capture) rejects the future. Without this
+                // clause the raw Error would unwind the drain thread (the
+                // token granter) and leak every still-parked actor.
                 if (firstException.isNone()) {
                     firstException = Some(Exception("actor ${i} aborted by an Error: ${e}."))
                 }
             }
         }
 
-        // Drain registered actors beyond the futures list above (a
-        // retained route — no producer registers such actors today:
-        // user-invoked spawns never register).
+        // Also drain registered actors beyond the futures list (a retained
+        // route — no producer registers such actors today).
         pctRoute(coord, { => coord.drainActors() })
 
         // The authoritative cycle-abort verdict (op-result capture may
@@ -320,9 +249,7 @@ internal func runWindowInternal(coord: PctCoordinator, actors: Array<Array<() ->
             deadlocked = true
         }
 
-        // buildSchedule throws on protocol failures (they fail the window
-        // loudly); the surrounding finally drops the active-window
-        // reference on that path too.
+        // Throws on protocol violations: the window fails loudly.
         let schedule = coord.buildSchedule()
 
         PctWindowReport(
@@ -333,9 +260,6 @@ internal func runWindowInternal(coord: PctCoordinator, actors: Array<Array<() ->
         )
     } finally {
         if (installed) {
-            // Only the installer clears: a failed install (-3) must
-            // leave the winner's reference in place — see the span
-            // comment above.
             pctInstallCurrentIteration(None)
         }
     }

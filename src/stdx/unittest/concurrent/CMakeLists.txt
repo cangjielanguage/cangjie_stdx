@@ -44,6 +44,7 @@ set(UNITTEST_CONCURRENT_SRCS
     pretty_table.cj
     scenario_builder.cj
     concurrent_scenario.cj
+    scenario_engine.cj
     scenario_result.cj
     scenario_runner.cj
     equatable_obj.cj

@@ -29,9 +29,8 @@ protected class ActorResult {
     
     protected prop duration: Duration {
         get() {
-            // A wall-clock rollback can make the recorded end precede the
-            // start; the report shows a zero span rather than a negative
-            // one (and avgDuration stays a sane calibration input).
+            // A wall-clock rollback can make end precede start; clamp to a
+            // zero span so avgDuration stays a sane calibration input.
             let span = endTime - startTime
             if (span < Duration.Zero) {
                 return Duration.Zero
@@ -70,6 +69,35 @@ protected class ScenarioIterationResult {
         get() {
             dporReport
         }
+    }
+
+    /**
+     * This iteration without its reproduction artifacts (the schedule and
+     * the DPOR report). The outcome, the actor rows and the consistency
+     * verdict are shared, not copied.
+     */
+    protected func withoutArtifacts(): ScenarioIterationResult {
+        ScenarioIterationResult(
+            iteration: iteration,
+            failedAfter: failedAfter,
+            actorResults: actorResults,
+            consistencyValidation: consistencyValidation
+        )
+    }
+
+    /**
+     * This iteration with the DPOR exploration report attached; its
+     * schedule, if it has one, is kept.
+     */
+    protected func withDporReport(report: DporReport): ScenarioIterationResult {
+        ScenarioIterationResult(
+            iteration: iteration,
+            failedAfter: failedAfter,
+            actorResults: actorResults,
+            consistencyValidation: consistencyValidation,
+            pctSchedule: pctSchedule,
+            dporReport: Some(report)
+        )
     }
     
     protected prop avgDuration: Duration {
@@ -133,29 +161,16 @@ protected class ScenarioIterationResult {
 }
 
 /**
- * Top-level result of running a `ConcurrentScenario`: aggregates the
- * per-iteration outcomes, the overall verdict, and a printable report.
- *
- * A `ScenarioResult` is produced by `ConcurrentScenario.run()`. It exposes:
- * - the number of iterations actually executed;
- * - a `passed` boolean that is `true` iff every executed iteration succeeded
- *   (all actors ran without throwing *and* consistency validation, if
- *   enabled, found the recorded history consistent);
- * - the list of per-iteration `ConsistencyValidationResult`s (empty if no
- *   consistency validator was attached to the scenario);
- * - the recorded PCT schedule / the DPOR exploration report of the run;
- * - a multi-line `report()` renderer returning a `PrettyText` (the scenario
- *   name, the total duration and the aggregate actor counts surface in it).
- *
- * On success the report is a one-line summary; on failure it is verbose by
- * default, embedding the per-failed-iteration consistency verdict and
- * mismatch table.
+ * Top-level result of running a `ConcurrentScenario`, produced by
+ * `ConcurrentScenario.run()`: the executed iterations' outcomes and
+ * `passed` verdict, their consistency verdicts, the recorded PCT schedule
+ * or DPOR report, and a printable `report()`.
  */
 public class ScenarioResult {
     protected ScenarioResult(
-        /** Human-readable scenario name (set via the `scenario(name)` entry point). */
+        /** Scenario name (from the `scenario(name)` entry point). */
         private let scenarioName!: String,
-        /** Number of iterations actually executed (may be less than the configured count due to early-exit on first failure). */
+        /** Iterations actually executed; early exit can make this fewer. */
         public let iterationsExecuted!: Int64,
         protected let iterationResults!: ArrayList<ScenarioIterationResult>,
         /** Total wall-clock duration of the `ConcurrentScenario.run()` call. */
@@ -163,13 +178,10 @@ public class ScenarioResult {
     ) {}
     
     /**
-     * `true` iff every executed iteration succeeded — i.e. all actors ran
-     * without throwing, the `verify` predicate (if any) returned `true`, and
-     * the consistency validator (if any) found the recorded history consistent.
-     *
-     * Note that a `true` verdict does *not* prove the absence of races — it
-     * only means no consistency violation was observed within the executed
-     * iterations. Stress testing is probabilistic by nature.
+     * `true` iff every executed iteration succeeded: all actors ran without
+     * throwing, the `verify` predicate (if any) returned `true` and the
+     * consistency validator (if any) found the history consistent. This
+     * does *not* prove the absence of races.
      */
     public prop passed: Bool {
         get() {
@@ -183,13 +195,9 @@ public class ScenarioResult {
     }
 
     /**
-     * Per-iteration consistency validation verdicts, in execution order
-     * (sequential mode) or completion order (parallel mode).
-     *
-     * Iterations for which no consistency validator was attached (e.g. simple
-     * capture-based scenarios with no `reset` and no `withState`) are absent
-     * from the list; iterations that ran a validator appear here regardless of
-     * whether they passed or failed.
+     * Per-iteration consistency verdicts, in execution order (sequential
+     * mode) or completion order (parallel mode). Iterations without a
+     * validator are absent; the others appear whether they passed or failed.
      */
     public prop consistencyValidations: ArrayList<ConsistencyValidationResult> {
         get() {
@@ -200,7 +208,6 @@ public class ScenarioResult {
         }
     }
 
-    /** Total number of successful actor executions summed across all iterations. */
     private prop totalSuccessCount: Int64 {
         get() {
             var count: Int64 = 0
@@ -211,7 +218,6 @@ public class ScenarioResult {
         }
     }
     
-    /** Total number of failed actor executions summed across all iterations. */
     private prop totalFailureCount: Int64 {
         get() {
             var count: Int64 = 0
@@ -223,12 +229,11 @@ public class ScenarioResult {
     }
 
     /**
-     * The recorded PCT schedule of this run (PCT mode only; `None` in stress
-     * mode).
-     *
-     * Returns the schedule of the first *failed* iteration — the reproduction
-     * artifact for a bug — or, if every iteration passed, the schedule of the
-     * first iteration.
+     * The recorded PCT schedule of this run (`None` in stress mode): the
+     * first failed iteration's schedule (the reproduction artifact), or the
+     * first iteration's if every one passed. In DPOR mode a failed
+     * iteration carries its schedule, and so does the last one when every
+     * one passed.
      */
     public prop pctSchedule: ?PCTSchedule {
         get() {
@@ -248,9 +253,8 @@ public class ScenarioResult {
     }
 
     /**
-     * The DPOR exploration report of this run (DPOR mode only; `None` in
-     * the other modes): schedules explored, exhaustion, deadlock verdict,
-     * and the last executed schedule.
+     * The DPOR exploration report (`None` in the other modes): schedules
+     * explored, exhaustion, deadlock verdict and the last executed schedule.
      */
     public prop dporReport: ?DporReport {
         get() {
@@ -264,19 +268,14 @@ public class ScenarioResult {
     }
     
     /**
-     * Render a multi-line human-readable report of this scenario result.
+     * Render a human-readable report: a summary (scenario name, iteration
+     * count, total duration, status, aggregate actor success/failure
+     * counts) plus, for each failed iteration, the one-line consistency
+     * verdict and the mismatch table from
+     * `ConsistencyValidationResult.getMismatchDetails()`.
      *
-     * On success the report is a brief summary (scenario name, iteration count,
-     * total duration, status `PASSED`, aggregate actor success / failure
-     * counts). On failure the report additionally embeds, for each failed
-     * iteration, the one-line consistency verdict and the per-actor mismatch
-     * table produced by `ConsistencyValidationResult.getMismatchDetails()`.
-     *
-     * The report is returned as a `PrettyText` so it can be streamed to any
-     * `PrettyPrinter` (e.g. a colorised terminal reporter) without losing
-     * structure; call `.toString()` to flatten it to a plain `String`.
-     *
-     * @return a `PrettyText` rendering of this result
+     * @return a `PrettyText` for any `PrettyPrinter`; `.toString()` gives
+     *         a plain `String`
      */
     public func report(): PrettyText {
         let pt = PrettyText()
@@ -288,46 +287,62 @@ public class ScenarioResult {
           .appendLine("  Total successes: ${totalSuccessCount}")
           .appendLine("  Total failures: ${totalFailureCount}")
 
-        for (iter in iterationResults) { // cjlint-ignore !G.FUN.01 nesting mirrors the linear match>for>if structure of the validation/exploration algorithm; each level performs one distinct step with an early exit, so flattening would obscure the flow
+        for (iter in iterationResults) {
             if (!iter.allSucceeded) {
-                if (let Some(consResult) <- iter.consistencyValidation) {
-                    if (!consResult.isConsistent) {
-                        pt.appendLine("")
-                          .appendLine("Iteration ${iter.iteration} failures:")
-                          .append("  Consistency validation failed:")
-                          .newLine()
-                        if (let Some(mismatch) <- consResult.getMismatchDetails()) {
-                            pt.append(mismatch)
-                        }
-                        pt.newLine()
-                    }
-                }
-                for (r in iter.actorResults) {
-                    if (!r.isSuccess) {
-                        pt.appendLine("  Actor ${r.actorName}: ${r.getExceptionMessage()}")
-                    }
-                }
-                if (let Some(s) <- iter.pctScheduleOpt) {
-                    pt.appendLine("  PCT schedule: ${s.report()}")
-                    if (s.gridPoints == 0 && s.events.size > 0) {
-                        pt.appendLine("  PCT grid: 0 grid points — compile the test with --cj-pct " +
-                            "to also switch right after atomic operations")
-                    }
-                }
-                if (let Some(dpor) <- iter.dporReportOpt) {
-                    pt.appendLine("  DPOR exploration: ${dpor.stats}" +
-                        (if (dpor.exhausted) { "" } else { " (stopped early)" }))
-                    if (dpor.depthPruned) {
-                        pt.appendLine("  DPOR note: exploration depth-pruned by the switch bound — " +
-                            "raise switchBound(...) for completeness")
-                    }
-                    if (dpor.deadlocked) {
-                        pt.appendLine("  DPOR deadlock: a proven wait-for cycle aborted a schedule")
-                    }
-                }
+                appendFailureDetails(pt, iter)
             }
         }
 
         pt
+    }
+
+    /**
+     * Append one failed iteration's details to `pt`: the consistency
+     * verdict and its mismatch table, the failed actors, and the
+     * reproduction artifacts (the PCT schedule and DPOR exploration
+     * summaries).
+     */
+    private func appendFailureDetails(pt: PrettyText, iter: ScenarioIterationResult): Unit {
+        if (let Some(consResult) <- iter.consistencyValidation) {
+            if (!consResult.isConsistent) {
+                pt.appendLine("")
+                  .appendLine("Iteration ${iter.iteration} failures:")
+                  .append("  Consistency validation failed:")
+                  .newLine()
+                if (let Some(mismatch) <- consResult.getMismatchDetails()) {
+                    pt.append(mismatch)
+                } else {
+                    // No mismatch table (validation could not run):
+                    // the one-line verdict names the error instead.
+                    pt.append("  ")
+                    pt.append(consResult.report())
+                    pt.newLine()
+                }
+                pt.newLine()
+            }
+        }
+        for (r in iter.actorResults) {
+            if (!r.isSuccess) {
+                pt.appendLine("  Actor ${r.actorName}: ${r.getExceptionMessage()}")
+            }
+        }
+        if (let Some(s) <- iter.pctScheduleOpt) {
+            pt.appendLine("  PCT schedule: ${s.report()}")
+            if (s.gridPoints == 0 && s.events.size > 0) {
+                pt.appendLine("  PCT grid: 0 grid points — compile the test with --cj-pct " +
+                    "to also switch right after atomic operations")
+            }
+        }
+        if (let Some(dpor) <- iter.dporReportOpt) {
+            pt.appendLine("  DPOR exploration: ${dpor.stats}" +
+                (if (dpor.exhausted) { "" } else { " (stopped early)" }))
+            if (dpor.depthPruned) {
+                pt.appendLine("  DPOR note: exploration depth-pruned by the switch bound — " +
+                    "raise switchBound(...) for completeness")
+            }
+            if (dpor.deadlocked) {
+                pt.appendLine("  DPOR deadlock: a proven wait-for cycle aborted a schedule")
+            }
+        }
     }
 }
