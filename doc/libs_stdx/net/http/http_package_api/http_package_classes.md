@@ -1664,6 +1664,10 @@ public class ClientBuilder {
 >
 > 该类提供了一系列配置参数的函数，配置完成后调用 [build](./http_package_classes.md#func-build) 函数构造出 [Client](./http_package_classes.md#class-client) 实例。配置函数中说明了参数的取值范围，但配置函数本身不做参数合法性校验，[build](./http_package_classes.md#func-build) 时统一进行校验。
 
+> **注意：**
+>
+> 客户端默认对服务端响应施加以下大小限制（当前不可配置）：响应状态行/单个响应头（单行）最大 32768 字节、响应头总大小最大 8192 字节；超出时抛出 [HttpException](http_package_exceptions.md#class-httpexception)（如 'ReadLine size ... exceeds limit 32768.'、'Response header size ... exceeds limit 8192.'）。与下发超大响应头的服务端交互将导致请求失败。
+
 ### init()
 
 ```cangjie
@@ -8932,7 +8936,11 @@ main(): Unit {
 public func maxRequestHeaderSize(size: Int64): ServerBuilder
 ```
 
-功能：设定服务端允许客户端发送单个请求的请求头最大长度，请求头长度超过该值时，将返回状态码为 431 的响应；仅对 HTTP/1.1 生效，HTTP/2 中有专门的配置 maxHeaderListSize。
+功能：设定服务端允许客户端发送的单个请求的请求头总大小上限，默认值为 8192 字节，请求头总大小超过该值时，将返回状态码为 431 的响应（响应体包含 'Total header size exceeds limit' 及具体限制数值）；仅对 HTTP/1.1 生效，HTTP/2 中有专门的配置 maxHeaderListSize。
+
+> **注意：**
+>
+> 除请求头总大小限制外，单个请求头（单行）大小固定上限为 32768 字节且不可配置；该限制在逐行读取请求头时先于总大小限制生效，超出时同样返回 431（响应体包含 'Single header size exceeds limit'）。
 
 参数：
 
