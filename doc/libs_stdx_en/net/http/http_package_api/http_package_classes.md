@@ -68,7 +68,7 @@ Type: UInt32
 public prop httpProxy: String
 ```
 
-Functionality: Gets the client's HTTP proxy, which applies only to requests whose target URL uses the `http` scheme; when [httpsProxy](#prop-httpsproxy) is not configured, `https` targets connect directly and do not fall back to this proxy. By default uses the system environment variable `http_proxy`. Represented as a string in the format: `"http://host:port"`, e.g., `"http://192.168.1.1:80"`.
+Functionality: Gets the client's HTTP proxy, which applies only to requests whose target URL uses the `http` scheme; when [httpsProxy](#prop-httpsproxy) is not configured, `https` targets connect directly and do not fall back to this proxy. By default uses the system environment variable `http_proxy`. Represented as a string in the format: `"http://host:port"`, e.g., `"http://192.168.1.1:80"`. This value (including the environment variable's value) must start with `http://`, otherwise an [IllegalArgumentException](../../core/core_package_api/core_package_exceptions.md#class-illegalargumentexception) is thrown when building the [Client](http_package_classes.md#class-client).
 
 Type: String
 
@@ -78,7 +78,7 @@ Type: String
 public prop httpsProxy: String
 ```
 
-Functionality: Gets the client's HTTPS proxy, which applies only to requests whose target URL uses the `https` scheme (including HTTP/2 over TLS); when [httpProxy](#prop-httpproxy) is not configured, `http` targets connect directly and do not fall back to this proxy. By default uses the system environment variable `https_proxy`. Represented as a string in the format: `"http://host:port"`, e.g., `"http://192.168.1.1:443"`.
+Functionality: Gets the client's HTTPS proxy, which applies only to requests whose target URL uses the `https` scheme (including HTTP/2 over TLS); when [httpProxy](#prop-httpproxy) is not configured, `http` targets connect directly and do not fall back to this proxy. By default uses the system environment variable `https_proxy`. Represented as a string in the format: `"http://host:port"`, e.g., `"http://192.168.1.1:443"`. This value (including the environment variable's value) must start with `http://` rather than `https://` (the https in the name refers to the target protocol the proxy applies to; the proxy address itself must use the http scheme), otherwise an [IllegalArgumentException](../../core/core_package_api/core_package_exceptions.md#class-illegalargumentexception) is thrown when building the [Client](http_package_classes.md#class-client).
 
 Type: String
 
@@ -638,7 +638,7 @@ Return Value:
 public func httpProxy(addr: String): ClientBuilder
 ```
 
-Function: Set the client's HTTP proxy, which applies only to requests whose target URL uses the `http` scheme; when [httpsProxy](#func-httpsproxystring) is not configured, `https` targets connect directly and do not fall back to this proxy. By default, it uses the value of the system environment variable `http_proxy`.
+Function: Set the client's HTTP proxy, which applies only to requests whose target URL uses the `http` scheme; when [httpsProxy](#func-httpsproxystring) is not configured, `https` targets connect directly and do not fall back to this proxy. By default, it uses the value of the system environment variable `http_proxy`. The `addr` parameter (as well as the value of the system environment variable `http_proxy` read by default) must start with `http://` (for example, `http://192.168.1.1:8081`); the `https://` scheme or a bare `host:port` form is not accepted, otherwise an [IllegalArgumentException](../../core/core_package_api/core_package_exceptions.md#class-illegalargumentexception) is thrown at [build](./http_package_classes.md#func-build) time.
 
 Parameters:
 
@@ -654,7 +654,7 @@ Return Value:
 public func httpsProxy(addr: String): ClientBuilder
 ```
 
-Function: Set the client's HTTPS proxy, which applies only to requests whose target URL uses the `https` scheme (including HTTP/2 over TLS); when [httpProxy](#func-httpproxystring) is not configured, `http` targets connect directly and do not fall back to this proxy. By default, it uses the value of the system environment variable `https_proxy`. When accessing an HTTPS target through this proxy, if the proxy replies to the CONNECT tunnel request with a non-2xx status code, the thrown HttpException carries the proxy's status code, reason phrase, and the Proxy-Authenticate header (if present).
+Function: Set the client's HTTPS proxy, which applies only to requests whose target URL uses the `https` scheme (including HTTP/2 over TLS); when [httpProxy](#func-httpproxystring) is not configured, `http` targets connect directly and do not fall back to this proxy. By default, it uses the value of the system environment variable `https_proxy`. The `addr` parameter (as well as the value of the system environment variable `https_proxy` read by default) must likewise start with `http://` rather than `https://` — the https in the name refers to the target protocol the proxy applies to, and the proxy address itself must use the http scheme (for example, `http://192.168.1.1:443`); the `https://` scheme or a bare `host:port` form is not accepted, otherwise an [IllegalArgumentException](../../core/core_package_api/core_package_exceptions.md#class-illegalargumentexception) is thrown at [build](./http_package_classes.md#func-build) time. When accessing an HTTPS target through this proxy, if the proxy replies to the CONNECT tunnel request with a non-2xx status code, the thrown HttpException carries the proxy's status code, reason phrase, and the Proxy-Authenticate header (if present).
 
 Parameters:
 
