@@ -2409,7 +2409,7 @@ public class FileHandler <: HttpRequestHandler {
 
 文件下载：
 
-- 构造 [FileHandler](http_package_classes.md#class-filehandler) 时需要传入待下载文件的路径，目前一个 [FileHandler](http_package_classes.md#class-filehandler) 只能处理一个文件的下载；
+- 构造 [FileHandler](http_package_classes.md#class-filehandler) 时需要传入待下载文件的路径，目前一个 [FileHandler](http_package_classes.md#class-filehandler) 只能处理一个文件的下载；不支持传入目录路径提供静态文件服务——传入目录路径时，直接请求该路由将因目录无法按文件打开而失败（500），子路径请求因未注册对应路由而返回 404，如需下载多个文件请为每个文件分别注册 [FileHandler](http_package_classes.md#class-filehandler)；
 - 下载文件只能使用 GET 请求，其他请求返回 400 状态码；
 - 文件如果不存在，将返回 404 状态码。
 
@@ -2437,7 +2437,7 @@ public init(path: String, handlerType!: FileHandlerType = DownLoad, bufferSize!:
 
 参数：
 
-- path: String - [FileHandler](http_package_classes.md#class-filehandler) 构造时需要传入的文件或者目录路径字符串，上传模式中只能传入存在的目录路径；路径中存在../时，用户需要确认标准化后的绝对路径是期望传入的路径。
+- path: String - [FileHandler](http_package_classes.md#class-filehandler) 构造时需要传入的路径字符串：DownLoad 模式仅支持单个已存在的文件路径（不支持目录，详见 [FileHandler](http_package_classes.md#class-filehandler) 类说明）；UpLoad 模式仅支持传入一个存在的目录路径，上传到服务端的文件将保存在该目录中；路径中存在../时，用户需要确认标准化后的绝对路径是期望传入的路径。
 - handlerType!: [FileHandlerType](http_package_enums.md#enum-filehandlertype) - 构造 [FileHandler](http_package_classes.md#class-filehandler) 时指定当前 [FileHandler](http_package_classes.md#class-filehandler) 的工作模式，默认为 DownLoad 下载模式。
 - bufferSize!: Int64 - 内部从网络读取或者写入的缓冲区大小，默认值为 64*1024（64k），若小于 4096，则使用 4096 作为缓冲区大小。
 
@@ -2516,7 +2516,7 @@ public init(path: String, handlerType!: FileHandlerType = DownLoad, bufferSize!:
 
 参数：
 
-- path: String - [FileHandler](http_package_classes.md#class-filehandler) 构造时需要传入的文件或者目录路径字符串，上传模式中只能传入存在的目录路径；路径中存在../时，用户需要确认标准化后的绝对路径是期望传入的路径。
+- path: String - [FileHandler](http_package_classes.md#class-filehandler) 构造时需要传入的路径字符串：DownLoad 模式仅支持单个已存在的文件路径（不支持目录，详见 [FileHandler](http_package_classes.md#class-filehandler) 类说明）；UpLoad 模式仅支持传入一个存在的目录路径，上传到服务端的文件将保存在该目录中；路径中存在../时，用户需要确认标准化后的绝对路径是期望传入的路径。
 - handlerType!: [FileHandlerType](http_package_enums.md#enum-filehandlertype) - 构造 [FileHandler](http_package_classes.md#class-filehandler) 时指定当前 [FileHandler](http_package_classes.md#class-filehandler) 的工作模式，默认为 DownLoad 下载模式。
 - bufferSize!: Int64 - 内部从网络读取或者写入的缓冲区大小，默认值为 64*1024（64k），若小于 4096，则使用 4096 作为缓冲区大小。
 - validator!: (String) -> Bool - 用户自定义的文件名校验函数，仅上传模式有效。入参是上传的文件在 multipart 数据报文中的 filename，返回值是用户自定义函数的校验结果。如果校验结果是 false，则中断上传请求，并返回“400 Bad Request”，同时删除本次请求已上传到 path 目录的文件。

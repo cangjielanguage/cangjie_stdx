@@ -1050,7 +1050,7 @@ Function: Handles file downloads or uploads.
 
 File Download:
 
-- When constructing [FileHandler](http_package_classes.md#class-filehandler), provide the path of the file to download. Currently, one [FileHandler](http_package_classes.md#class-filehandler) can only handle one file download.
+- When constructing [FileHandler](http_package_classes.md#class-filehandler), provide the path of the file to download. Currently, one [FileHandler](http_package_classes.md#class-filehandler) can only handle one file download. Directory paths are not supported for static file serving: when a directory path is passed, requests to the route fail with a 500 status code (the directory cannot be opened as a file), and sub-path requests return 404 because no route is registered for them; register one [FileHandler](http_package_classes.md#class-filehandler) per file to serve multiple downloads.
 - Only GET requests are allowed for downloads; other requests return a 400 status code.
 - If the file does not exist, a 404 status code is returned.
 
@@ -1078,7 +1078,7 @@ Function: Constructor for [FileHandler](http_package_classes.md#class-filehandle
 
 Parameters:
 
-- path: String - The file or directory path string for [FileHandler](http_package_classes.md#class-filehandler) construction. In upload mode, only existing directory paths are allowed. If the path contains "../", ensure the normalized absolute path matches the intended input.
+- path: String - The path string for [FileHandler](http_package_classes.md#class-filehandler) construction: in DownLoad mode, only a single existing file path is supported (directories are not supported; see the [FileHandler](http_package_classes.md#class-filehandler) class description); in upload mode, only one existing directory path is allowed, and uploaded files will be saved in that directory. If the path contains "../", ensure the normalized absolute path matches the intended input.
 - handlerType!: [FileHandlerType](http_package_enums.md#enum-filehandlertype) - Specifies the working mode of [FileHandler](http_package_classes.md#class-filehandler). Default is DownLoad mode.
 - bufferSize!: Int64 - Internal buffer size for network read/write operations. Default is 64*1024 (64k). If less than 4096, 4096 is used.
 
@@ -1097,7 +1097,7 @@ Function: Constructor for [FileHandler](http_package_classes.md#class-filehandle
 
 Parameters:
 
-- path: String - The file or directory path string for [FileHandler](http_package_classes.md#class-filehandler) construction. In upload mode, only existing directory paths are allowed. If the path contains "../", ensure the normalized absolute path matches the intended input.
+- path: String - The path string for [FileHandler](http_package_classes.md#class-filehandler) construction: in DownLoad mode, only a single existing file path is supported (directories are not supported; see the [FileHandler](http_package_classes.md#class-filehandler) class description); in upload mode, only one existing directory path is allowed, and uploaded files will be saved in that directory. If the path contains "../", ensure the normalized absolute path matches the intended input.
 - handlerType!: [FileHandlerType](http_package_enums.md#enum-filehandlertype) - Specifies the working mode of [FileHandler](http_package_classes.md#class-filehandler). Default is DownLoad mode.
 - bufferSize!: Int64 - Internal buffer size for network read/write operations. Default is 64*1024 (64k). If less than 4096, 4096 is used.
 - validator!: (String) -> Bool - The user-defined file name validation function(only effective in upload mode). It takes the filename of the uploaded file as the parameter from the multipart request, and returns the validation result from the user-defined function. If the result is false, the upload request is interrupted, a '400 Bad Request' response is returned, and any files already uploaded to the path directory are deleted. 
