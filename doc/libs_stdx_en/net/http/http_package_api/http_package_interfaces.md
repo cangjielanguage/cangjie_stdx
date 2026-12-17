@@ -182,6 +182,11 @@ If storing [Cookie](http_package_classes.md#class-cookie) exceeds the limit (300
 - Entries exceeding 50 per domain;
 - If all [Cookie](http_package_classes.md#class-cookie) have the same priority, those with earlier `last-access` attributes are removed first.
 
+> **Note:**
+>
+> - The capacity cleanup above is triggered only when the total number of stored [Cookie](http_package_classes.md#class-cookie) entries reaches the limit (3000 entries); no capacity eviction is performed before that, and the number of [Cookie](http_package_classes.md#class-cookie) entries sharing the same domain may exceed 50 ("exceeding 50 per domain" only participates as a priority order during such cleanup, and is not an immediate, always-enforced per-domain cap).
+> - Since the capacity cleanup is triggered only by the total count, an untrusted server can keep sending [Cookie](http_package_classes.md#class-cookie) entries with the same domain to exceed the per-domain threshold above and increase client memory usage; for strict per-domain/total control, configure a custom [CookieJar](http_package_interfaces.md#interface-cookiejar) implementation via [ClientBuilder.cookieJar](http_package_classes.md#func-cookiejarcookiejar).
+
 Parameters:
 
 - url: [URL](../../../encoding/url/url_package_api/url_package_classes.md#class-url) - The URL that generated this [Cookie](http_package_classes.md#class-cookie).

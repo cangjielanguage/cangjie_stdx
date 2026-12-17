@@ -182,6 +182,11 @@ func storeCookies(url: URL, cookies: ArrayList<Cookie>): Unit
 - 相同 domain 中超过 50 条以上的部分；
 - 所有 [Cookie](http_package_classes.md#class-cookie)具有相同优先级的 [Cookie](http_package_classes.md#class-cookie) 则优先删除 `last-access` 属性更早的。
 
+> **注意：**
+>
+> - 上述容量清理仅在存储时 [Cookie](http_package_classes.md#class-cookie) 总数达到上限（3000 条）时触发；总数未达上限时不进行任何容量淘汰，此时相同 domain 的 [Cookie](http_package_classes.md#class-cookie) 数量可以超过 50 条（"超过 50 条"仅作为清理时的优先级顺序参与，并非常驻的即时上限）。
+> - 由于容量清理仅由总量触发，不受信任的服务端可持续下发相同 domain 的 [Cookie](http_package_classes.md#class-cookie)，使其数量超出上述域内阈值并增加客户端内存占用；如需严格的域内/总量控制，请通过 [ClientBuilder.cookieJar](http_package_classes.md#func-cookiejarcookiejar) 配置自定义 [CookieJar](http_package_interfaces.md#interface-cookiejar) 实现。
+
 参数：
 
 - url: [URL](../../../encoding/url/url_package_api/url_package_classes.md#class-url) - 产生该 [Cookie](http_package_classes.md#class-cookie) 的 url。
