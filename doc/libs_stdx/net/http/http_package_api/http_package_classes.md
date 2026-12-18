@@ -8359,6 +8359,10 @@ public class ServerBuilder {
 >
 > 该类提供了一系列配置参数的函数，配置完成后调用 [build](./http_package_classes.md#func-build-3) 函数构造出 [Server](./http_package_classes.md#class-server) 实例。配置函数中说明了参数的取值范围，但配置函数本身不做参数合法性校验，[build](./http_package_classes.md#func-build-3) 时统一进行校验。
 
+> **注意：**
+>
+> `ServerBuilder` 的各层超时默认值均为 `Duration.Max`，即默认不进行任何超时限制（设置为 `Duration.Max` 时不会创建对应的超时定时器），连接可以被无限期保持。生产环境必须显式配置有限的超时时间（如 `readTimeout`、`writeTimeout`、`readHeaderTimeout`、`httpKeepAliveTimeout`），否则恶意客户端可通过慢速发送请求等方式长期占用连接与服务端资源（如 slowloris 攻击），可能导致服务不可用（参见 CWE-400）。
+
 ### init()
 
 ```cangjie
@@ -8637,7 +8641,7 @@ headerTableSize: 8192
 public func httpKeepAliveTimeout(timeout: Duration): ServerBuilder
 ```
 
-功能：HTTP/1.1 专用，设定服务端连接保活时长，该时长内客户端未再次发送请求，服务端将关闭长连接，默认不进行限制。
+功能：HTTP/1.1 专用，设定服务端连接保活时长，该时长内客户端未再次发送请求，服务端将关闭长连接。默认值为 `Duration.Max`，即不进行超时限制（此时不会创建保活超时定时器），空闲长连接会被无限期保持；生产环境建议显式设置有限的超时时间，避免空闲连接长期占用服务端资源。
 
 参数：
 
@@ -9083,7 +9087,7 @@ public func protocolServiceFactory(factory: ProtocolServiceFactory): ServerBuild
 public func readHeaderTimeout(timeout: Duration): ServerBuilder
 ```
 
-功能：设定服务端读取客户端发送一个请求的请求头最大时长，超过该时长将不再进行读取并关闭连接，默认不进行限制。超时后服务端直接关闭连接，不发送响应。
+功能：设定服务端读取客户端发送一个请求的请求头最大时长，超过该时长将不再进行读取并关闭连接。默认值为 `Duration.Max`，即不进行超时限制（此时不会创建读请求头超时定时器）；不配置该值时，服务端可能因客户端慢速发送请求头而长期占用连接和资源，增加遭受慢速攻击（如 slowloris）的风险，生产环境建议显式设置有限的超时时间。超时后服务端直接关闭连接，不发送响应。
 
 参数：
 
@@ -9119,7 +9123,7 @@ main(): Unit {
 public func readTimeout(timeout: Duration): ServerBuilder
 ```
 
-功能：设定服务端读取一个请求的最大时长，超过该时长将不再进行读取并关闭连接，默认不进行限制。该时长覆盖从等待请求到请求读取完成的整个过程，连接空闲等待下一个请求的时长同样计入；超时后服务端直接关闭连接，不发送响应。建议在生产环境中显式设置该值。若不配置，服务端可能因慢速请求长期占用连接和资源，增加遭受慢请求类攻击的风险。
+功能：设定服务端读取一个请求的最大时长，超过该时长将不再进行读取并关闭连接。默认值为 `Duration.Max`，即不进行超时限制（此时不会创建读超时定时器）。该时长覆盖从等待请求到请求读取完成的整个过程，连接空闲等待下一个请求的时长同样计入；超时后服务端直接关闭连接，不发送响应。建议在生产环境中显式设置该值。若不配置，服务端可能因慢速请求长期占用连接和资源，增加遭受慢请求类攻击的风险。
 
 参数：
 
@@ -9258,7 +9262,7 @@ main(): Unit {
 public func writeTimeout(timeout: Duration): ServerBuilder
 ```
 
-功能：设定服务端发送一个响应的最大时长，超过该时长将不再进行写入并关闭连接，默认不进行限制。建议在生产环境中显式设置该值。若不配置，服务端可能因慢速读写长期占用连接和资源，增加遭受慢连接类攻击的风险。
+功能：设定服务端发送一个响应的最大时长，超过该时长将不再进行写入并关闭连接。默认值为 `Duration.Max`，即不进行超时限制（此时不会创建写超时定时器）。建议在生产环境中显式设置该值。若不配置，服务端可能因慢速读写长期占用连接和资源，增加遭受慢连接类攻击的风险。
 
 参数：
 

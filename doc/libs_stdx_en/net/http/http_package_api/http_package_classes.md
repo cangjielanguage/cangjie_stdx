@@ -3095,6 +3095,10 @@ Configurations not explicitly marked for specific versions in [ServerBuilder](ht
 >
 > This class provides a series of configuration functions. After configuration, call [build](./http_package_classes.md#func-build-3) to construct a [Server](./http_package_classes.md#class-server) instance. Configuration functions specify parameter ranges but don't validate them - validation occurs during [build](./http_package_classes.md#func-build-3).
 
+> **Note:**
+>
+> All timeout settings of `ServerBuilder` default to `Duration.Max`, which means no timeout is enforced by default (no timeout timer is created for `Duration.Max`), and connections can be held indefinitely. Production environments must explicitly configure finite timeout values (such as `readTimeout`, `writeTimeout`, `readHeaderTimeout`, and `httpKeepAliveTimeout`). Otherwise, malicious clients can hold connections and server resources for a long time by sending requests slowly (for example, slowloris attacks), potentially making the service unavailable (see CWE-400).
+
 ### init()
 
 ```cangjie
@@ -3210,7 +3214,7 @@ Return Value:
 public func httpKeepAliveTimeout(timeout: Duration): ServerBuilder
 ```
 
-Function: HTTP/1.1 specific. Sets the server's connection keep-alive duration. The server will close persistent connections if no subsequent requests are received within this duration. Default is unlimited.
+Function: HTTP/1.1 specific. Sets the server's connection keep-alive duration. The server will close persistent connections if no subsequent requests are received within this duration. The default value is `Duration.Max`, which means no timeout is enforced (no keep-alive timeout timer is created in this case) and idle persistent connections are held indefinitely. It is recommended to explicitly configure a finite timeout in production to prevent idle connections from occupying server resources for a long time.
 
 Parameters:
 
@@ -3418,7 +3422,7 @@ Return Value:
 public func readHeaderTimeout(timeout: Duration): ServerBuilder
 ```
 
-Function: Sets the maximum duration for reading a request header. Closes connection if exceeded. Default is unlimited. When the timeout expires, the server closes the connection directly without sending a response.
+Function: Sets the maximum duration for reading a request header. Closes connection if exceeded. The default value is `Duration.Max`, which means no timeout is enforced (no header-read timeout timer is created in this case). Without this configuration, clients sending request headers slowly may keep connections and server resources occupied for a long time, increasing the risk of slow attacks (for example, slowloris); it is recommended to explicitly configure a finite timeout in production. When the timeout expires, the server closes the connection directly without sending a response.
 
 Parameters:
 
@@ -3434,7 +3438,7 @@ Return Value:
 public func readTimeout(timeout: Duration): ServerBuilder
 ```
 
-Function: Sets the maximum duration for reading a complete request. Closes connection if exceeded. Default is unlimited. The duration covers the entire process from waiting for a request until the request is fully read, including the idle time waiting for the next request on a keep-alive connection; when the timeout expires, the server closes the connection directly without sending a response. It is recommended to set this explicitly in production. Otherwise, slow requests may keep connections and server resources occupied for too long, increasing the risk of slow-request attacks.
+Function: Sets the maximum duration for reading a complete request. Closes connection if exceeded. The default value is `Duration.Max`, which means no timeout is enforced (no read timeout timer is created in this case). The duration covers the entire process from waiting for a request until the request is fully read, including the idle time waiting for the next request on a keep-alive connection; when the timeout expires, the server closes the connection directly without sending a response. It is recommended to set this explicitly in production. Otherwise, slow requests may keep connections and server resources occupied for too long, increasing the risk of slow-request attacks.
 
 Parameters:
 
@@ -3498,7 +3502,7 @@ Return Value:
 public func writeTimeout(timeout: Duration): ServerBuilder
 ```
 
-Function: Set the maximum duration for the server to send a response. Exceeding this duration will stop writing and close the connection. By default, there is no limit. It is recommended to set this explicitly in production. Otherwise, slow reads or writes may keep connections and server resources occupied for too long, increasing the risk of slow-connection attacks.
+Function: Set the maximum duration for the server to send a response. Exceeding this duration will stop writing and close the connection. The default value is `Duration.Max`, which means no timeout is enforced (no write timeout timer is created in this case). It is recommended to set this explicitly in production. Otherwise, slow reads or writes may keep connections and server resources occupied for too long, increasing the risk of slow-connection attacks.
 
 Parameters:
 
