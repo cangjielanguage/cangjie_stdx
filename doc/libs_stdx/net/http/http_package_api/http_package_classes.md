@@ -5093,6 +5093,8 @@ public class HttpResponse <: ToString
 
 此类定义了 http 中响应 Response 的相关接口，客户端用该类读取服务端返回的响应。
 
+使用完响应后，应读取完全部 body 或调用 [close](http_package_classes.md#func-close) 释放底层连接；直接丢弃响应对象（既不读取 body 也不调用 close）会导致底层连接无法及时归还连接池，详见 [close](http_package_classes.md#func-close) 说明。
+
 父类型：
 
 - ToString
@@ -5415,6 +5417,7 @@ public func close(): Unit
 > - 如果使用者已读完 body，无需调用此接口再释放资源。
 > - HTTP/1.1 下，body 读完时底层连接已归还到 Client 的连接池中，供同一 Client 的后续请求复用；此时再调用本接口不会关闭该连接，本响应 body 的 Resource 在调用本接口后 isClosed() 返回 true。
 > - 底层连接的生命周期由 Client 管理，同一连接可能被多个响应依次复用：已读完 body 的响应调用本接口不会关闭底层连接，因此不会改变共享过该连接的其他响应 body 的 Resource 的 isClosed() 返回值；若响应的 body 未读完，调用本接口会关闭底层连接，此后共享过该连接的其他响应 body 的 Resource 的 isClosed() 将返回 true；连接因其他原因真实关闭时（如 client.close()、空闲超时），效果相同。
+> - 若既不读取 body 也不调用本接口而直接丢弃响应对象，底层连接不会归还连接池，将保持占用直至该请求的 `readTimeout` 到期被强制关闭；期间其占用的连接池槽位不可复用，`poolSize` 个这样的丢弃会使后续请求停滞至 `readTimeout` 超时。
 
 示例：
 

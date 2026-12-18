@@ -1946,6 +1946,8 @@ Function: HTTP response class.
 
 This class defines interfaces related to the Response in HTTP. Clients use this class to read responses returned by the server.
 
+After using a response, read the entire body or call [close](http_package_classes.md#func-close) to release the underlying connection; dropping the response object directly (without reading the body or calling close) keeps the underlying connection from being returned to the connection pool in time. See the [close](http_package_classes.md#func-close) description for details.
+
 Parent Type:
 
 - `ToString`
@@ -2057,6 +2059,7 @@ Function：If the user no longer needs the unread body data, they can call this 
 > - There is no need to call this API to release resources again if the user has already read the body.
 > - In HTTP/1.1, when the body has been fully read, the underlying connection has already been returned to the Client's connection pool for reuse by subsequent requests of the same Client; calling this API again does not close that connection, and the isClosed() method on the Resource view of this response's body still returns true after this call.
 > - The lifecycle of the underlying connection is managed by the Client, and the same connection may be reused by multiple responses in sequence: calling this API on a response whose body has been fully read does not close the underlying connection, so it does not change the isClosed() result of the body Resource of other responses that have shared this connection; if the caller's body has not been fully read, calling this API closes the underlying connection, and the isClosed() method on the body Resource of other responses that have shared this connection then returns true; the same applies when the connection is actually closed for other reasons (such as client.close() or idle timeout).
+> - If the response object is dropped directly without reading the body or calling this API, the underlying connection is not returned to the connection pool and stays occupied until the request's `readTimeout` expires and force-closes it; during that time the connection-pool slot it occupies cannot be reused, and `poolSize` such dropped responses will stall subsequent requests until `readTimeout` expires.
 
 ### func toString()
 
