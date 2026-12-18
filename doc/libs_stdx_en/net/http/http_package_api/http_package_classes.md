@@ -526,6 +526,10 @@ Function: Used to construct [Client](http_package_classes.md#class-client) insta
 >
 > This class provides a series of functions to configure parameters. After configuration, call the [build](./http_package_classes.md#func-build) function to construct a [Client](./http_package_classes.md#class-client) instance. The configuration functions specify parameter value ranges but do not perform parameter validity checks; these are performed uniformly during [build](./http_package_classes.md#func-build).
 
+> **Note:**
+>
+> The client enforces the following default size limits on server responses (currently not configurable): the response status line / a single response header (one line) is limited to 32768 bytes, and the total response header size is limited to 8192 bytes; exceeding them throws an [HttpException](http_package_exceptions.md#class-httpexception) (for example, 'ReadLine size ... exceeds limit 32768.' or 'Response header size ... exceeds limit 8192.'). Interacting with servers that send oversized response headers will cause requests to fail.
+
 ### init()
 
 ```cangjie
@@ -3342,7 +3346,11 @@ Exceptions:
 public func maxRequestHeaderSize(size: Int64): ServerBuilder
 ```
 
-Function: Sets the maximum allowed request header size for client requests. Returns a 431 status code if exceeded. Only applies to HTTP/1.1 (HTTP/2 uses maxHeaderListSize).
+Function: Sets the total request header size limit for a single client request received by the server. The default value is 8192 bytes. When the total request header size exceeds this limit, a 431 response is returned (with a body containing 'Total header size exceeds limit' and the concrete limit value). Only applies to HTTP/1.1 (HTTP/2 uses maxHeaderListSize).
+
+> **Note:**
+>
+> In addition to the total request header size limit, a single request header (one line) has a fixed maximum size of 32768 bytes, which is not configurable; this limit takes effect while reading request headers line by line, before the total size limit, and exceeding it also returns a 431 response (with a body containing 'Single header size exceeds limit').
 
 Parameters:
 
