@@ -948,6 +948,24 @@ public class CHIRBuilder {
     }
 
     /**
+     * Inserts a VArray constructor with explicit success and exception targets.
+     * @param retTy Result VArray type.
+     * @param size Element count.
+     * @param initVal Repeated value, or Constant(null) for function initialization.
+     * @param initFunc Initializer function, or Constant(null) for repeated-value initialization.
+     * @param normal Success target.
+     * @param err Exception target.
+     * @return The inserted TryVArrayBuilder terminator.
+     */
+    public func createTryVArrayBuilder(
+        retTy: Type, size: Value, initVal: Value, initFunc: Value, normal: Block, err: Block
+    ): TryVArrayBuilder {
+        let expr = TryVArrayBuilder.create(retTy, size, initVal, initFunc, normal, err)
+        insertAndAdvance(expr)
+        return expr
+    }
+
+    /**
      * Performs the public behavior of `createTrySpawn`.
      * @param retTy The `retTy` parameter.
      * @param val The `val` parameter.

@@ -33,7 +33,7 @@ internal enum ExprKind {
     Goto | Branch | MultiBranch | Exit | Exclave |
     TryApply | TryInvoke | TryIntrinsic |
     RaiseException | TrySpawn | TryNumericCast |
-    TryAllocate | TryRawArrayAllocate |
+    TryAllocate | TryRawArrayAllocate | TryVArrayBuilder |
     TryNeg | TryAdd | TrySub | TryMul | TryDiv | TryMod | TryExp | TryLShift | TryRShift |
 
     // unary expr
@@ -116,6 +116,7 @@ internal enum ExprKind {
                 | TryNumericCast
                 | TryAllocate
                 | TryRawArrayAllocate
+                | TryVArrayBuilder
                 | TryNeg
                 | TryAdd
                 | TrySub
@@ -699,6 +700,7 @@ sealed abstract class Expression <: Base & ToString & Hashable & Equatable<Expre
                 | TryNumericCast
                 | TryAllocate
                 | TryRawArrayAllocate
+                | TryVArrayBuilder
                 | TryNeg
                 | TryAdd
                 | TrySub
@@ -4023,6 +4025,26 @@ public class UnaryExpression <: UnaryExpressionBase & Equatable<UnaryExpression>
  * Public definition of VArrayBuilder.
  */
 public class VArrayBuilder <: Expression & Equatable<VArrayBuilder> {
+    internal static let SIZE_INDEX: Int64 = 0
+    internal static let INIT_VAL_INDEX: Int64 = 1
+    internal static let INIT_FUNC_INDEX: Int64 = 2
+    internal static let NORMAL_OPERAND_COUNT: Int64 = 3
+
+    /** Number of elements in the VArray. */
+    public prop size: Value {
+        get() { _operands[SIZE_INDEX] }
+    }
+
+    /** Repeated element value, or Constant(null) when using an initializer function. */
+    public prop initVal: Value {
+        get() { _operands[INIT_VAL_INDEX] }
+    }
+
+    /** Initializer function, or Constant(null) when repeating an element value. */
+    public prop initFunc: Value {
+        get() { _operands[INIT_FUNC_INDEX] }
+    }
+
     internal init(size: Value, initVal: Value, initFunc: Value) {
         super(ExprKind.VArrayBuilder, ArrayList<Value>([size, initVal, initFunc]))
         addOperandUsers()
@@ -4050,6 +4072,78 @@ public class VArrayBuilder <: Expression & Equatable<VArrayBuilder> {
      * @return The `Bool` result.
      */
     public operator func==(other: VArrayBuilder): Bool {
+        return refEq(this, other)
+    }
+}
+
+/**
+ * VArray construction that transfers control to normalBranch or errorBranch.
+ */
+public class TryVArrayBuilder <: Expression & Equatable<TryVArrayBuilder> {
+    // Serialized successor indices follow the three fixed normal operand slots.
+    internal static let NORMAL_BRANCH_INDEX: Int64 = VArrayBuilder.NORMAL_OPERAND_COUNT
+    internal static let ERROR_BRANCH_INDEX: Int64 = NORMAL_BRANCH_INDEX + 1
+
+    /** Number of elements in the VArray. */
+    public prop size: Value {
+        get() { _operands[VArrayBuilder.SIZE_INDEX] }
+    }
+
+    /** Repeated element value, or Constant(null) when using an initializer function. */
+    public prop initVal: Value {
+        get() { _operands[VArrayBuilder.INIT_VAL_INDEX] }
+    }
+
+    /** Initializer function, or Constant(null) when repeating an element value. */
+    public prop initFunc: Value {
+        get() { _operands[VArrayBuilder.INIT_FUNC_INDEX] }
+    }
+
+    /** Target reached when construction completes successfully. */
+    public prop normalBranch: Block {
+        get() {
+            if (let Some(block) <- (_operands[NORMAL_BRANCH_INDEX] as Block)) {
+                return block
+            }
+            throw CHIRException("TryVArrayBuilder normal branch operand '${_operands[NORMAL_BRANCH_INDEX].toString()}' is not a block.")
+        }
+    }
+
+    /** Target reached when the initializer throws an exception. */
+    public prop errorBranch: Block {
+        get() {
+            if (let Some(block) <- (_operands[ERROR_BRANCH_INDEX] as Block)) {
+                return block
+            }
+            throw CHIRException("TryVArrayBuilder error branch operand '${_operands[ERROR_BRANCH_INDEX].toString()}' is not a block.")
+        }
+    }
+
+    internal init(size: Value, initVal: Value, initFunc: Value, normal: Block, err: Block) {
+        super(ExprKind.TryVArrayBuilder, ArrayList<Value>([size, initVal, initFunc, normal, err]))
+        addOperandUsers()
+    }
+
+    /**
+     * Creates a VArray constructor with explicit exception control flow.
+     * @param retTy Result VArray type.
+     * @param size Element count.
+     * @param initVal Repeated value, or Constant(null) for function initialization.
+     * @param initFunc Initializer function, or Constant(null) for repeated-value initialization.
+     * @param normal Success target.
+     * @param err Exception target.
+     * @return The detached TryVArrayBuilder terminator.
+     */
+    public static func create(
+        retTy: Type, size: Value, initVal: Value, initFunc: Value, normal: Block, err: Block
+    ): TryVArrayBuilder {
+        let expr = TryVArrayBuilder(size, initVal, initFunc, normal, err)
+        expr._attributes.setAttr(Attribute.PluginAdded, true)
+        expr._result = LocalVar(retTy, expr)
+        return expr
+    }
+
+    public operator func==(other: TryVArrayBuilder): Bool {
         return refEq(this, other)
     }
 }

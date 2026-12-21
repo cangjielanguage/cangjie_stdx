@@ -22700,37 +22700,32 @@ Output:
 op_eq_TryUnaryExpression: true
 ```
 
-## class VArrayBuilder
+## class TryVArrayBuilder
 
 ```cangjie
-public class VArrayBuilder <: Expression & Equatable<VArrayBuilder>
+public class TryVArrayBuilder <: Expression & Equatable<TryVArrayBuilder> {}
 ```
 
-Function: VArray builder expression.
+Function: Represents a VArray construction expression with exception handling.
+
+This expression is a terminator. Both [isTerminator](#func-isterminator) and [hasExceptionBranch](#func-hasexceptionbranch) return `true`. Control transfers to the success branch after construction or to the exception branch if initialization throws.
+
+Supports repeated-value and function-based initialization. The unused initializer operand must be the result of a [Constant](#class-constant) containing null, constructed with the [createConstant](#func-createconstantliteralvalue) method of [CHIRBuilder](#class-chirbuilder) and a [NullLiteral](#class-nullliteral).
 
 Parent Types:
 
-- Expression
-- Equatable\<VArrayBuilder>
+- [Expression](#class-expression)
+- Equatable\<TryVArrayBuilder>
 
-### static func create(Type, Value, Value, Value)
+### prop errorBranch
 
 ```cangjie
-public static func create(retTy: Type, size: Value, initVal: Value, initFunc: Value): VArrayBuilder
+public prop errorBranch: Block
 ```
 
-Function: Creates a VArray builder expression, specifying the return type, array size, initial value, and initialization function.
+Function: Gets the target block reached when initialization throws an exception.
 
-Parameters:
-
-- retTy: Type - The return type.
-- size: Value - The array size.
-- initVal: Value - The initial value.
-- initFunc: Value - The initialization function.
-
-Return Value:
-
-- [VArrayBuilder](#class-varraybuilder) - VArray builder expression instance.
+Type: [Block](#class-block)
 
 Example:
 
@@ -22740,13 +22735,498 @@ import stdx.chir.*
 
 main() {
     let pkg = Package("demo", AccessLevel.Public)
-    let f = pkg.addFunction(FuncType.get([IntType.getInt32(), IntType.getInt32(), FuncType.get([IntType.getInt32()], IntType.getInt32())], VArrayType.get(IntType.getInt32(), 5)), "f_m", "f", "demo")
+    let i32 = IntType.getInt32()
+    let i64 = IntType.getInt64()
+    let initTy = FuncType.get([i64], i32)
+    let f = pkg.addFunction(FuncType.get([], UnitType.get()), "f_m", "f", "demo")
     f.initBody()
-    let sizeVal = f.parameters[0]
-    let initVal = f.parameters[1]
-    let initFunc = f.parameters[2]
-    let builder = VArrayBuilder.create(VArrayType.get(IntType.getInt32(), 5), sizeVal, initVal, initFunc)
-    println("static_create: ${builder.result.toString().size > 0}")
+    let body = f.body.getOrThrow()
+    let builder = CHIRBuilder(InsertPosition.AtEnd(body.entryBlock))
+    let size = builder.createConstant(IntLiteral.get(i64, 2u64)).result
+    let initVal = builder.createConstant(IntLiteral.get(i32, 7u64)).result
+    let initFunc = builder.createConstant(NullLiteral.get(initTy)).result
+    let normal = body.appendBlock()
+    let err = body.appendBlock()
+    normal.appendExpr(Exit.create())
+    err.appendExpr(Exit.create())
+    let expr = builder.createTryVArrayBuilder(VArrayType.get(i32, 2), size, initVal, initFunc, normal, err)
+    let ok = expr.errorBranch == err
+    println("prop_errorBranch: ${ok}")
+}
+```
+
+Output:
+
+```text
+prop_errorBranch: true
+```
+
+### prop initFunc
+
+```cangjie
+public prop initFunc: Value
+```
+
+Function: Gets the initializer function. For repeated-value initialization, this property is the result of a [Constant](#class-constant) containing null, with the initializer function type.
+
+Type: [Value](#class-value)
+
+Example:
+
+<!-- verify -->
+```cangjie
+import stdx.chir.*
+
+main() {
+    let pkg = Package("demo", AccessLevel.Public)
+    let i32 = IntType.getInt32()
+    let i64 = IntType.getInt64()
+    let initTy = FuncType.get([i64], i32)
+    let f = pkg.addFunction(FuncType.get([], UnitType.get()), "f_m", "f", "demo")
+    f.initBody()
+    let body = f.body.getOrThrow()
+    let builder = CHIRBuilder(InsertPosition.AtEnd(body.entryBlock))
+    let size = builder.createConstant(IntLiteral.get(i64, 2u64)).result
+    let initVal = builder.createConstant(NullLiteral.get(i32)).result
+    let initFunc = pkg.addFunction(initTy, "init_m", "init", "demo")
+    let normal = body.appendBlock()
+    let err = body.appendBlock()
+    normal.appendExpr(Exit.create())
+    err.appendExpr(Exit.create())
+    let expr = builder.createTryVArrayBuilder(VArrayType.get(i32, 2), size, initVal, initFunc, normal, err)
+    let ok = expr.initFunc == initFunc
+    println("prop_initFunc: ${ok}")
+}
+```
+
+Output:
+
+```text
+prop_initFunc: true
+```
+
+### prop initVal
+
+```cangjie
+public prop initVal: Value
+```
+
+Function: Gets the element value used for repeated-value initialization. When an initializer function is used, this property is the result of a [Constant](#class-constant) containing null, with the array element type.
+
+Type: [Value](#class-value)
+
+Example:
+
+<!-- verify -->
+```cangjie
+import stdx.chir.*
+
+main() {
+    let pkg = Package("demo", AccessLevel.Public)
+    let i32 = IntType.getInt32()
+    let i64 = IntType.getInt64()
+    let initTy = FuncType.get([i64], i32)
+    let f = pkg.addFunction(FuncType.get([], UnitType.get()), "f_m", "f", "demo")
+    f.initBody()
+    let body = f.body.getOrThrow()
+    let builder = CHIRBuilder(InsertPosition.AtEnd(body.entryBlock))
+    let size = builder.createConstant(IntLiteral.get(i64, 2u64)).result
+    let initVal = builder.createConstant(IntLiteral.get(i32, 7u64)).result
+    let initFunc = builder.createConstant(NullLiteral.get(initTy)).result
+    let normal = body.appendBlock()
+    let err = body.appendBlock()
+    normal.appendExpr(Exit.create())
+    err.appendExpr(Exit.create())
+    let expr = builder.createTryVArrayBuilder(VArrayType.get(i32, 2), size, initVal, initFunc, normal, err)
+    let ok = expr.initVal == initVal
+    println("prop_initVal: ${ok}")
+}
+```
+
+Output:
+
+```text
+prop_initVal: true
+```
+
+### prop normalBranch
+
+```cangjie
+public prop normalBranch: Block
+```
+
+Function: Gets the target block reached after successful construction.
+
+Type: [Block](#class-block)
+
+Example:
+
+<!-- verify -->
+```cangjie
+import stdx.chir.*
+
+main() {
+    let pkg = Package("demo", AccessLevel.Public)
+    let i32 = IntType.getInt32()
+    let i64 = IntType.getInt64()
+    let initTy = FuncType.get([i64], i32)
+    let f = pkg.addFunction(FuncType.get([], UnitType.get()), "f_m", "f", "demo")
+    f.initBody()
+    let body = f.body.getOrThrow()
+    let builder = CHIRBuilder(InsertPosition.AtEnd(body.entryBlock))
+    let size = builder.createConstant(IntLiteral.get(i64, 2u64)).result
+    let initVal = builder.createConstant(IntLiteral.get(i32, 7u64)).result
+    let initFunc = builder.createConstant(NullLiteral.get(initTy)).result
+    let normal = body.appendBlock()
+    let err = body.appendBlock()
+    normal.appendExpr(Exit.create())
+    err.appendExpr(Exit.create())
+    let expr = builder.createTryVArrayBuilder(VArrayType.get(i32, 2), size, initVal, initFunc, normal, err)
+    let ok = expr.normalBranch == normal
+    println("prop_normalBranch: ${ok}")
+}
+```
+
+Output:
+
+```text
+prop_normalBranch: true
+```
+
+### prop size
+
+```cangjie
+public prop size: Value
+```
+
+Function: Gets the value specifying the number of VArray elements.
+
+Type: [Value](#class-value)
+
+Example:
+
+<!-- verify -->
+```cangjie
+import stdx.chir.*
+
+main() {
+    let pkg = Package("demo", AccessLevel.Public)
+    let i32 = IntType.getInt32()
+    let i64 = IntType.getInt64()
+    let initTy = FuncType.get([i64], i32)
+    let f = pkg.addFunction(FuncType.get([], UnitType.get()), "f_m", "f", "demo")
+    f.initBody()
+    let body = f.body.getOrThrow()
+    let builder = CHIRBuilder(InsertPosition.AtEnd(body.entryBlock))
+    let size = builder.createConstant(IntLiteral.get(i64, 2u64)).result
+    let initVal = builder.createConstant(IntLiteral.get(i32, 7u64)).result
+    let initFunc = builder.createConstant(NullLiteral.get(initTy)).result
+    let normal = body.appendBlock()
+    let err = body.appendBlock()
+    normal.appendExpr(Exit.create())
+    err.appendExpr(Exit.create())
+    let expr = builder.createTryVArrayBuilder(VArrayType.get(i32, 2), size, initVal, initFunc, normal, err)
+    let ok = expr.size == size
+    println("prop_size: ${ok}")
+}
+```
+
+Output:
+
+```text
+prop_size: true
+```
+
+### static func create(Type, Value, Value, Value, Block, Block)
+
+```cangjie
+public static func create(
+    retTy: Type, size: Value, initVal: Value, initFunc: Value, normal: Block, err: Block
+): TryVArrayBuilder
+```
+
+Function: Creates a VArray construction expression with success and exception branches.
+
+The returned expression is detached. Use [Block.appendExpr](#func-appendexprexpression) to append it to a block.
+
+Parameters:
+
+- retTy: [Type](#class-type) - The result [VArrayType](#class-varraytype).
+- size: [Value](#class-value) - The element count, which must match the fixed length of the result type.
+- initVal: [Value](#class-value) - The repeated element value, or the result of a null constant with the element type when using an initializer function.
+- initFunc: [Value](#class-value) - The initializer function, or the result of a null constant with the initializer function type for repeated-value initialization.
+- normal: [Block](#class-block) - The success target block, in the same function's block group as the exception target.
+- err: [Block](#class-block) - The exception target block.
+
+Return Value:
+
+- [TryVArrayBuilder](#class-tryvarraybuilder) - VArray construction expression with exception handling.
+
+Example:
+
+<!-- verify -->
+```cangjie
+import stdx.chir.*
+
+main() {
+    let pkg = Package("demo", AccessLevel.Public)
+    let i32 = IntType.getInt32()
+    let i64 = IntType.getInt64()
+    let initTy = FuncType.get([i64], i32)
+    let f = pkg.addFunction(FuncType.get([], UnitType.get()), "f_m", "f", "demo")
+    f.initBody()
+    let body = f.body.getOrThrow()
+    let builder = CHIRBuilder(InsertPosition.AtEnd(body.entryBlock))
+    let size = builder.createConstant(IntLiteral.get(i64, 2u64)).result
+    let initVal = builder.createConstant(NullLiteral.get(i32)).result
+    let initFunc = pkg.addFunction(initTy, "init_m", "init", "demo")
+    let normal = body.appendBlock()
+    let err = body.appendBlock()
+    normal.appendExpr(Exit.create())
+    err.appendExpr(Exit.create())
+    let expr = TryVArrayBuilder.create(VArrayType.get(i32, 2), size, initVal, initFunc, normal, err)
+    body.entryBlock.appendExpr(expr)
+    let ok = expr.result.ty == VArrayType.get(i32, 2) &&
+        expr.normalBranch == normal &&
+        expr.errorBranch == err
+    println("static_create: ${ok}")
+}
+```
+
+Output:
+
+```text
+static_create: true
+```
+
+### operator func ==(TryVArrayBuilder)
+
+```cangjie
+public operator func ==(other: TryVArrayBuilder): Bool
+```
+
+Function: Compares two TryVArrayBuilder references to determine whether they refer to the same instance.
+
+Parameters:
+
+- other: [TryVArrayBuilder](#class-tryvarraybuilder) - The expression to compare.
+
+Return Value:
+
+- Bool - Whether the references refer to the same instance.
+
+Example:
+
+<!-- verify -->
+```cangjie
+import stdx.chir.*
+
+main() {
+    let pkg = Package("demo", AccessLevel.Public)
+    let i32 = IntType.getInt32()
+    let i64 = IntType.getInt64()
+    let initTy = FuncType.get([i64], i32)
+    let f = pkg.addFunction(FuncType.get([], UnitType.get()), "f_m", "f", "demo")
+    f.initBody()
+    let body = f.body.getOrThrow()
+    let builder = CHIRBuilder(InsertPosition.AtEnd(body.entryBlock))
+    let size = builder.createConstant(IntLiteral.get(i64, 2u64)).result
+    let initVal = builder.createConstant(IntLiteral.get(i32, 7u64)).result
+    let initFunc = builder.createConstant(NullLiteral.get(initTy)).result
+    let normal = body.appendBlock()
+    let err = body.appendBlock()
+    normal.appendExpr(Exit.create())
+    err.appendExpr(Exit.create())
+    let expr = builder.createTryVArrayBuilder(VArrayType.get(i32, 2), size, initVal, initFunc, normal, err)
+    let ok = expr == expr
+    println("op_eq_TryVArrayBuilder: ${ok}")
+}
+```
+
+Output:
+
+```text
+op_eq_TryVArrayBuilder: true
+```
+
+## class VArrayBuilder
+
+```cangjie
+public class VArrayBuilder <: Expression & Equatable<VArrayBuilder> {}
+```
+
+Function: Represents a VArray builder expression.
+
+Supports repeated-value and function-based initialization. The unused initializer operand must be the result of a [Constant](#class-constant) containing null, constructed with the [createConstant](#func-createconstantliteralvalue) method of [CHIRBuilder](#class-chirbuilder) and a [NullLiteral](#class-nullliteral).
+
+Parent Types:
+
+- [Expression](#class-expression)
+- Equatable\<VArrayBuilder>
+
+### prop initFunc
+
+```cangjie
+public prop initFunc: Value
+```
+
+Function: Gets the initializer function. For repeated-value initialization, this property is the result of a [Constant](#class-constant) containing null, with the initializer function type.
+
+Type: [Value](#class-value)
+
+Example:
+
+<!-- verify -->
+```cangjie
+import stdx.chir.*
+
+main() {
+    let pkg = Package("demo", AccessLevel.Public)
+    let i32 = IntType.getInt32()
+    let i64 = IntType.getInt64()
+    let initTy = FuncType.get([i64], i32)
+    let f = pkg.addFunction(FuncType.get([], UnitType.get()), "f_m", "f", "demo")
+    f.initBody()
+    let body = f.body.getOrThrow()
+    let builder = CHIRBuilder(InsertPosition.AtEnd(body.entryBlock))
+    let size = builder.createConstant(IntLiteral.get(i64, 2u64)).result
+    let initVal = builder.createConstant(NullLiteral.get(i32)).result
+    let initFunc = pkg.addFunction(initTy, "init_m", "init", "demo")
+    let expr = builder.createVArrayBuilder(VArrayType.get(i32, 2), size, initVal, initFunc)
+    let ok = expr.initFunc == initFunc
+    println("prop_initFunc: ${ok}")
+}
+```
+
+Output:
+
+```text
+prop_initFunc: true
+```
+
+### prop initVal
+
+```cangjie
+public prop initVal: Value
+```
+
+Function: Gets the element value used for repeated-value initialization. When an initializer function is used, this property is the result of a [Constant](#class-constant) containing null, with the array element type.
+
+Type: [Value](#class-value)
+
+Example:
+
+<!-- verify -->
+```cangjie
+import stdx.chir.*
+
+main() {
+    let pkg = Package("demo", AccessLevel.Public)
+    let i32 = IntType.getInt32()
+    let i64 = IntType.getInt64()
+    let initTy = FuncType.get([i64], i32)
+    let f = pkg.addFunction(FuncType.get([], UnitType.get()), "f_m", "f", "demo")
+    f.initBody()
+    let body = f.body.getOrThrow()
+    let builder = CHIRBuilder(InsertPosition.AtEnd(body.entryBlock))
+    let size = builder.createConstant(IntLiteral.get(i64, 2u64)).result
+    let initVal = builder.createConstant(IntLiteral.get(i32, 7u64)).result
+    let initFunc = builder.createConstant(NullLiteral.get(initTy)).result
+    let expr = builder.createVArrayBuilder(VArrayType.get(i32, 2), size, initVal, initFunc)
+    let ok = expr.initVal == initVal
+    println("prop_initVal: ${ok}")
+}
+```
+
+Output:
+
+```text
+prop_initVal: true
+```
+
+### prop size
+
+```cangjie
+public prop size: Value
+```
+
+Function: Gets the value specifying the number of VArray elements.
+
+Type: [Value](#class-value)
+
+Example:
+
+<!-- verify -->
+```cangjie
+import stdx.chir.*
+
+main() {
+    let pkg = Package("demo", AccessLevel.Public)
+    let i32 = IntType.getInt32()
+    let i64 = IntType.getInt64()
+    let initTy = FuncType.get([i64], i32)
+    let f = pkg.addFunction(FuncType.get([], UnitType.get()), "f_m", "f", "demo")
+    f.initBody()
+    let body = f.body.getOrThrow()
+    let builder = CHIRBuilder(InsertPosition.AtEnd(body.entryBlock))
+    let size = builder.createConstant(IntLiteral.get(i64, 2u64)).result
+    let initVal = builder.createConstant(IntLiteral.get(i32, 7u64)).result
+    let initFunc = builder.createConstant(NullLiteral.get(initTy)).result
+    let expr = builder.createVArrayBuilder(VArrayType.get(i32, 2), size, initVal, initFunc)
+    let ok = expr.size == size
+    println("prop_size: ${ok}")
+}
+```
+
+Output:
+
+```text
+prop_size: true
+```
+
+### static func create(Type, Value, Value, Value)
+
+```cangjie
+public static func create(retTy: Type, size: Value, initVal: Value, initFunc: Value): VArrayBuilder
+```
+
+Function: Creates a VArray builder expression.
+
+The returned expression is detached. Use [Block.appendExpr](#func-appendexprexpression) to append it to a block.
+
+Parameters:
+
+- retTy: [Type](#class-type) - The result [VArrayType](#class-varraytype).
+- size: [Value](#class-value) - The element count, which must match the fixed length of the result type.
+- initVal: [Value](#class-value) - The repeated element value, or the result of a null constant with the element type when using an initializer function.
+- initFunc: [Value](#class-value) - The initializer function, or the result of a null constant with the initializer function type for repeated-value initialization.
+
+Return Value:
+
+- [VArrayBuilder](#class-varraybuilder) - VArray builder expression.
+
+Example:
+
+<!-- verify -->
+```cangjie
+import stdx.chir.*
+
+main() {
+    let pkg = Package("demo", AccessLevel.Public)
+    let i32 = IntType.getInt32()
+    let i64 = IntType.getInt64()
+    let initTy = FuncType.get([i64], i32)
+    let f = pkg.addFunction(FuncType.get([], UnitType.get()), "f_m", "f", "demo")
+    f.initBody()
+    let body = f.body.getOrThrow()
+    let builder = CHIRBuilder(InsertPosition.AtEnd(body.entryBlock))
+    let size = builder.createConstant(IntLiteral.get(i64, 2u64)).result
+    let initVal = builder.createConstant(IntLiteral.get(i32, 7u64)).result
+    let initFunc = builder.createConstant(NullLiteral.get(initTy)).result
+    let expr = VArrayBuilder.create(VArrayType.get(i32, 2), size, initVal, initFunc)
+    body.entryBlock.appendExpr(expr)
+    let ok = expr.result.ty == VArrayType.get(i32, 2)
+    println("static_create: ${ok}")
 }
 ```
 
@@ -22762,15 +23242,15 @@ static_create: true
 public operator func ==(other: VArrayBuilder): Bool
 ```
 
-Function: Reference comparison, determines whether two VArrayBuilder instances are the same instance.
+Function: Compares two VArrayBuilder references to determine whether they refer to the same instance.
 
 Parameters:
 
-- other: VArrayBuilder - Another VArray builder expression.
+- other: [VArrayBuilder](#class-varraybuilder) - The expression to compare.
 
 Return Value:
 
-- Bool - Whether they are the same reference.
+- Bool - Whether the references refer to the same instance.
 
 Example:
 
@@ -22780,13 +23260,19 @@ import stdx.chir.*
 
 main() {
     let pkg = Package("demo", AccessLevel.Public)
-    let f = pkg.addFunction(FuncType.get([IntType.getInt32(), IntType.getInt32(), FuncType.get([IntType.getInt32()], IntType.getInt32())], VArrayType.get(IntType.getInt32(), 5)), "f_m", "f", "demo")
+    let i32 = IntType.getInt32()
+    let i64 = IntType.getInt64()
+    let initTy = FuncType.get([i64], i32)
+    let f = pkg.addFunction(FuncType.get([], UnitType.get()), "f_m", "f", "demo")
     f.initBody()
-    let sizeVal = f.parameters[0]
-    let initVal = f.parameters[1]
-    let initFunc = f.parameters[2]
-    let builder = VArrayBuilder.create(VArrayType.get(IntType.getInt32(), 5), sizeVal, initVal, initFunc)
-    println("op_eq_VArrayBuilder: ${builder == builder}")
+    let body = f.body.getOrThrow()
+    let builder = CHIRBuilder(InsertPosition.AtEnd(body.entryBlock))
+    let size = builder.createConstant(IntLiteral.get(i64, 2u64)).result
+    let initVal = builder.createConstant(IntLiteral.get(i32, 7u64)).result
+    let initFunc = builder.createConstant(NullLiteral.get(initTy)).result
+    let expr = builder.createVArrayBuilder(VArrayType.get(i32, 2), size, initVal, initFunc)
+    let ok = expr == expr
+    println("op_eq_VArrayBuilder: ${ok}")
 }
 ```
 
@@ -26071,6 +26557,69 @@ Output:
 createTryUnaryNeg: true
 ```
 
+### func createTryVArrayBuilder(Type, Value, Value, Value, Block, Block)
+
+```cangjie
+public func createTryVArrayBuilder(
+    retTy: Type, size: Value, initVal: Value, initFunc: Value, normal: Block, err: Block
+): TryVArrayBuilder
+```
+
+Function: Creates and inserts a VArray construction expression with success and exception branches at the current insertion point, then advances the insertion point.
+
+Both targets must be in the same function's block group as the insertion block. Inserting the terminator registers the corresponding predecessor relationships.
+
+Parameters:
+
+- retTy: [Type](#class-type) - The result [VArrayType](#class-varraytype).
+- size: [Value](#class-value) - The element count, which must match the fixed length of the result type.
+- initVal: [Value](#class-value) - The repeated element value, or the result of a null constant with the element type when using an initializer function.
+- initFunc: [Value](#class-value) - The initializer function, or the result of a null constant with the initializer function type for repeated-value initialization.
+- normal: [Block](#class-block) - The success target block, in the same function's block group as the exception target.
+- err: [Block](#class-block) - The exception target block.
+
+Return Value:
+
+- [TryVArrayBuilder](#class-tryvarraybuilder) - VArray construction expression with exception handling.
+
+Example:
+
+<!-- verify -->
+```cangjie
+import stdx.chir.*
+
+main() {
+    let pkg = Package("demo", AccessLevel.Public)
+    let i32 = IntType.getInt32()
+    let i64 = IntType.getInt64()
+    let initTy = FuncType.get([i64], i32)
+    let f = pkg.addFunction(FuncType.get([], UnitType.get()), "f_m", "f", "demo")
+    f.initBody()
+    let body = f.body.getOrThrow()
+    let builder = CHIRBuilder(InsertPosition.AtEnd(body.entryBlock))
+    let size = builder.createConstant(IntLiteral.get(i64, 2u64)).result
+    let initVal = builder.createConstant(NullLiteral.get(i32)).result
+    let initFunc = pkg.addFunction(initTy, "init_m", "init", "demo")
+    let normal = body.appendBlock()
+    let err = body.appendBlock()
+    normal.appendExpr(Exit.create())
+    err.appendExpr(Exit.create())
+    let expr = builder.createTryVArrayBuilder(VArrayType.get(i32, 2), size, initVal, initFunc, normal, err)
+    let ok = expr.result.ty == VArrayType.get(i32, 2) &&
+        expr.normalBranch == normal &&
+        expr.errorBranch == err &&
+        normal.predecessors.size == 1 &&
+        normal.predecessors[0] == body.entryBlock
+    println("createTryVArrayBuilder: ${ok}")
+}
+```
+
+Output:
+
+```text
+createTryVArrayBuilder: true
+```
+
 ### func createTuple(Array\<Value>)
 
 ```cangjie
@@ -26359,14 +26908,14 @@ createVArray: true
 public func createVArrayBuilder(retTy: Type, size: Value, initVal: Value, initFunc: Value): VArrayBuilder
 ```
 
-Function: Creates a VArray builder expression.
+Function: Creates and inserts a VArray builder expression at the current insertion point, then advances the insertion point.
 
 Parameters:
 
-- retTy: Type - Return type.
-- size: Value - Array size value.
-- initVal: Value - Initialization value.
-- initFunc: Value - Initialization function value.
+- retTy: [Type](#class-type) - The result [VArrayType](#class-varraytype).
+- size: [Value](#class-value) - The element count, which must match the fixed length of the result type.
+- initVal: [Value](#class-value) - The repeated element value, or the result of a null constant with the element type when using an initializer function.
+- initFunc: [Value](#class-value) - The initializer function, or the result of a null constant with the initializer function type for repeated-value initialization.
 
 Return Value:
 
@@ -26380,13 +26929,19 @@ import stdx.chir.*
 
 main() {
     let pkg = Package("demo", AccessLevel.Public)
-    let initF = pkg.addFunction(FuncType.get([IntType.getInt32()], IntType.getInt32()), "init_m", "init", "demo")
+    let i32 = IntType.getInt32()
+    let i64 = IntType.getInt64()
+    let initTy = FuncType.get([i64], i32)
     let f = pkg.addFunction(FuncType.get([], UnitType.get()), "f_m", "f", "demo")
     f.initBody()
-    let block = f.body.getOrThrow().entryBlock
-    let builder = CHIRBuilder(InsertPosition.AtEnd(block))
-    let expr = builder.createVArrayBuilder(IntType.getInt32(), IntLiteral.get(IntType.getInt64(), 5), IntLiteral.get(IntType.getInt32(), 0), initF)
-    println("createVArrayBuilder: ${expr.toString().size > 0}")
+    let body = f.body.getOrThrow()
+    let builder = CHIRBuilder(InsertPosition.AtEnd(body.entryBlock))
+    let size = builder.createConstant(IntLiteral.get(i64, 2u64)).result
+    let initVal = builder.createConstant(IntLiteral.get(i32, 7u64)).result
+    let initFunc = builder.createConstant(NullLiteral.get(initTy)).result
+    let expr = builder.createVArrayBuilder(VArrayType.get(i32, 2), size, initVal, initFunc)
+    let ok = expr.result.ty == VArrayType.get(i32, 2)
+    println("createVArrayBuilder: ${ok}")
 }
 ```
 
