@@ -153,6 +153,8 @@ git clone https://gitcode.com/Cangjie/cangjie_stdx.git
 
 The stdx build omits the experimental JSON local-mode APIs by default. To include them, pass `--local_mode_api` to `build.py build` or `cjpm build`, or set `-DCANGJIE_ENABLE_LOCAL_MODE_API=ON` when configuring with CMake. Use a standard library built with these APIs enabled. If you supply another key-value `--cfg` to a cjpm build, also pass `--local_mode_api` or `--no_local_mode_api`; otherwise the JSON package's default is not loaded.
 
+When building stdx with cjpm, only `stdx.encoding.json` enables local mode because it uses local-mode syntax. Since the compiler rejects local mode with mock enabled, cjpm compiles this package with `--mock=off` even during `cjpm build --mock` or `cjpm test`. You can mock classes in other packages, but not in `stdx.encoding.json`.
+
 ##### Method 1
 
 Enter the project directory, and run the following commands:
