@@ -4,11 +4,6 @@
 >
 > 当前处于开发阶段，尚不具备完整功能。
 
-本版本的 `TryVArrayBuilder` 依赖包含 compiler#1487 修复的编译器 SDK，配套变更见
-[cangjie_compiler !2542](https://gitcode.com/Cangjie/cangjie_compiler/merge_requests/2542)。
-请先构建并安装配套 SDK，再构建 `stdx.chir`；构建时会检查 SDK schema 和属性位是否匹配。
-`TryVArrayBuilder` 追加到序列化枚举末尾，不改变已有表达式的编号。
-
 ## 功能介绍
 
 chir（Cangjie High-level IR）包提供类型系统与 CHIR 声明表示，包括：

@@ -4,12 +4,6 @@
 >
 > Under active development; functionality is not yet complete.
 
-This version requires a compiler SDK containing the compiler#1487 fix for
-`TryVArrayBuilder`, provided by [cangjie_compiler !2542](https://gitcode.com/Cangjie/cangjie_compiler/merge_requests/2542).
-Build and install the matching SDK before building `stdx.chir`; configuration checks
-its schema and attribute bits. `TryVArrayBuilder` is appended to the serialized enum,
-preserving the numeric values of existing expressions.
-
 ## Overview
 
 The **chir** (Cangjie High-level IR) package provides the type system and CHIR declaration model, including:

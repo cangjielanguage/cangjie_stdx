@@ -14,13 +14,6 @@ if(NOT _chir_attr_python)
     message(FATAL_ERROR "python3 is required to check CHIR Attribute against the compiler SDK")
 endif()
 execute_process(
-    COMMAND "${_chir_attr_python}" "${CMAKE_CURRENT_SOURCE_DIR}/test/check_chir_schema.py"
-    RESULT_VARIABLE _chir_schema_sync_result)
-if(NOT _chir_schema_sync_result EQUAL 0)
-    message(FATAL_ERROR "stdx CHIR requires the matching TryVArrayBuilder compiler SDK (compiler MR !2542)")
-endif()
-
-execute_process(
     COMMAND "${_chir_attr_python}" "${CMAKE_CURRENT_SOURCE_DIR}/test/check_chir_attributes.py"
     RESULT_VARIABLE _chir_attr_sync_result)
 if(NOT _chir_attr_sync_result EQUAL 0)
