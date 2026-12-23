@@ -50,9 +50,9 @@ extend TlsRawSocket {
                 }
                 return None
             } finally {
-                CJ_TLS_DYN_Call {
-                    dsgMsg: CPointer<DynMsg> => CJ_TLS_DYN_CertChainFree(chain, resultSize, dsgMsg)
-                }
+                var freeMsg = DynMsg()
+                CJ_TLS_DYN_CertChainFree(chain, resultSize, inout freeMsg)
+                checkDynMsg(freeMsg)
             }
         }
     }
@@ -109,13 +109,4 @@ foreign {
     ): CPointer<CertChainItem>
 
     func CJ_TLS_DYN_CertChainFree(chain: CPointer<CertChainItem>, itemsCount: Int64, dynMsg: CPointer<DynMsg>): Unit
-}
-
-func CJ_TLS_DYN_Call<T>(call: (CPointer<DynMsg>) -> T): T {
-    unsafe {
-        var dynMsg = DynMsg()
-        let res = call(inout dynMsg)
-        checkDynMsg(dynMsg)
-        return res
-    }
 }
