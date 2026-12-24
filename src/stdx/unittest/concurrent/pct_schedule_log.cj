@@ -12,40 +12,28 @@ import std.collection.ArrayList
 
 /**
  * The PCT schedule log: the recorded event stream of one iteration and
- * its replay state (PctScheduler owns and drives it — the coordinator
- * requests decisions and never touches this class).
+ * its replay state. PctScheduler owns and drives it; the coordinator
+ * never touches it. Replay mode walks the loaded events with a cursor:
+ * decision methods peek the next expected event and consume it on a
+ * match, or set `diverged` (a diverged replay stops consuming and
+ * continues recording; the flag is reported on the schedule).
  *
- * Record mode appends every decision event (switches, blocks, waits,
- * unlocks/releases/notifies, spawns, exits, PCPs, deadlock/resume
- * markers, fair yields). Replay mode instead walks a loaded event array
- * with a cursor: the scheduler's decision methods peek the next expected
- * event, consume it on a match (kind + from, and the per-actor decision
- * step where the schedule depends on it), and set `diverged` on a
- * mismatch — a diverged replay stops consuming and continues in record
- * mode, and the divergence flag is reported on the schedule.
- *
- * LOCK CONTRACT: this class is NOT thread-safe on its own. Every method
- * is called by the scheduler under the coordinator's lock. `diverged`
- * is accessor-guarded for the same reason: the scheduler's decision
- * methods read and write it directly (divergence is detected at their
- * target checks).
+ * LOCK CONTRACT: not thread-safe; every method runs under the
+ * coordinator's lock. The scheduler's decision methods read and write
+ * `diverged` directly (divergence is detected at their target checks).
  */
 internal class PctScheduleLog {
-    // The recorded event stream of the iteration.
     private let events = ArrayList<PctEvent>()
-    // Replay state: the loaded events (rejections happen at load), the
-    // cursor (advanced on each consumed match), and the divergence flag.
+    // Replay state: loaded events (validated at load), cursor, diverged flag.
     private var diverged: Bool = false
     private var replayMode: Bool = false
     private var replayEvents: Array<PctEvent> = []
     private var replayCursor: Int64 = 0
 
-    /** Has a replay decision mismatched the loaded schedule? */
     internal func isDiverged(): Bool {
         return diverged
     }
 
-    /** Flag the replay as diverged (stops consuming; record mode from here on). */
     internal func markDiverged(): Unit {
         diverged = true
     }
@@ -55,27 +43,20 @@ internal class PctScheduleLog {
         events.add(PctEvent(kind: kind, from: Int32(from), to: Int32(to), step: step))
     }
 
-    /** Snapshot the recorded events (the reported schedule's payload). */
     internal func eventsSnapshot(): Array<PctEvent> {
         return events.toArray()
     }
 
     /**
-     * Load a recorded schedule for replay. Returns 0 on success, -1 for
-     * an empty schedule, -2 for schedules containing Resume events
-     * (deadlock recovery depends on external wake timing and is not
-     * replayable), -3 for schedules marked deadlocked (a Phase D cycle
-     * abort unwound the actors mid-flight; the trailing decisions never
-     * happened), -4 for schedules marked diverged (their tail is
-     * record-mode output, no longer the schedule they describe), -5 when
-     * the schedule was recorded for a different scenario (actor-count
-     * mismatch — actor slots and the priority table are per-scenario),
-     * -6 when an event references an actor slot outside
-     * [0, expectedActorCount) (a foreign or hand-crafted event stream
-     * must never reach the coordinator's slot indexing — a promoted
-     * out-of-range victim would index the actor table out of bounds
-     * under the engine lock and strand every later dispatch).
-     * Call before spawning any thread.
+     * Load a recorded schedule for replay; call before spawning any
+     * thread. Returns 0 on success, -1 empty schedule, -2 contains
+     * `Resume` events (deadlock recovery depends on external wake timing),
+     * -3 flagged deadlocked (a cycle abort unwound the actors mid-flight),
+     * -4 flagged diverged (its tail is record-mode output), -5 recorded
+     * for a different scenario (actor-count mismatch; slots and the
+     * priority table are per-scenario), -6 an event names an actor slot
+     * outside [0, expectedActorCount) (it would index the actor table out
+     * of bounds).
      */
     internal func loadForReplay(schedule: PCTSchedule, expectedActorCount: Int64): Int32 {
         if (schedule.events.size == 0) {
@@ -94,10 +75,8 @@ internal class PctScheduleLog {
             if (ev.kind == Resume) {
                 return -2
             }
-            // Actor references: -1 encodes "no actor" (the initial release,
-            // a stranded token, a timer fire); anything else is a slot
-            // index and must stay inside the replaying scenario's actor
-            // table.
+            // -1 means "no actor" (initial release, stranded token, timer
+            // fire); anything else is a slot index into the actor table.
             if (ev.to >= 0 && Int64(ev.to) >= expectedActorCount) {
                 return -6
             }
@@ -112,16 +91,11 @@ internal class PctScheduleLog {
         return 0
     }
 
-    /** Is a schedule loaded and being replayed? */
     internal func isReplayMode(): Bool {
         return replayMode
     }
 
-    /**
-     * The next non-PCP replay event at the cursor, without consuming it
-     * (PCPs are consumed by consumePcps; Resume is rejected at load and
-     * never expected here).
-     */
+    /** The event at the cursor, unconsumed; None at the end or on `Resume`. */
     internal func peek(): ?PctEvent {
         if (replayCursor >= Int64(replayEvents.size)) {
             return None
@@ -133,16 +107,14 @@ internal class PctScheduleLog {
         return Some(ev)
     }
 
-    /** Advance the cursor past the just-matched event (a consumption). */
     internal func consume(): Unit {
         replayCursor++
     }
 
     /**
-     * Is the cursor's next replay event a Timer (a recorded virtual-time
-     * fire sitting immediately before the parking decision that triggered
-     * it — the transfer decisions check this first so the fire's flip
-     * happens before they consume their own event)?
+     * Is the next replay event a Timer? A recorded fire sits immediately
+     * before the parking decision that triggered it, so transfer decisions
+     * check this first: the fire's flip must precede their own consumption.
      */
     internal func peekIsTimer(): Bool {
         if (let Some(ev) <- peek()) {
@@ -151,23 +123,17 @@ internal class PctScheduleLog {
         return false
     }
     /**
-     * The decision methods' replay-matching primitive: try to consume the
-     * peeked event as this decision's expected match. `kind` (and
-     * `altKind`: the exit decisions accept Done/Complete, the park
-     * decisions accept their own event or a Deadlock) selects the
-     * acceptable event kinds; `from` must match when given (None = any —
-     * the Spawn registration has no from); `step` must match when given
-     * (the poll and fair-yield decisions key on the actor's decision
-     * counter). Returns the consumed event on a match, None otherwise.
+     * The decision methods' replay-matching primitive: consume the peeked
+     * event if its kind is `kind` or `altKind` and, when given, `from` and
+     * `step` (the actor's decision counter) match. None = any. Returns the
+     * consumed event, or None.
      *
-     * Divergence is CALLER policy (the scheduler's decision methods): a
-     * strict decision (whose schedule requires the event at this point —
-     * block, park, unlock, exit, spawn, the initial switch) treats None
-     * as divergence; a lenient one (an op-boundary or fair-yield switch —
-     * a non-matching peeked event simply belongs to a later decision)
-     * falls through to its fresh pick. The grant-target validation also
-     * stays with the caller: -1 is a legitimate recorded outcome for
-     * park/exit decisions and a divergence for the rest.
+     * Divergence is caller policy: a strict decision (block, park, unlock,
+     * exit, spawn, the initial switch) treats None as divergence; a lenient
+     * one (op-boundary or fair-yield switch: a non-matching event belongs
+     * to a later decision) falls through to its fresh pick. Grant-target
+     * validation is also the caller's: -1 is a legitimate recorded outcome
+     * for park/exit decisions and a divergence for the rest.
      */
     internal func tryConsume(kind: PctEventKind, altKind!: ?PctEventKind = None,
         from!: ?Int64 = None, step!: ?UInt64 = None): ?PctEvent {
@@ -196,12 +162,9 @@ internal class PctScheduleLog {
     }
 
     /**
-     * Consume the run of recorded PCP events at the cursor (replay
-     * mode's firePcp): `apply` runs for each promoted victim (the
-     * scheduler's promote), and each consumed event is re-recorded
-     * verbatim so a faithful replay's own schedule equals the loaded
-     * one. No RNG draws happen on this path, so the replay stream cannot
-     * desync.
+     * Consume the run of recorded PCP events at the cursor, calling `apply`
+     * for each promoted victim and re-logging each event verbatim: a
+     * faithful replay's schedule equals the loaded one.
      */
     internal func consumePcps(apply: (Int64) -> Unit): Unit {
         while (replayCursor < Int64(replayEvents.size)) {

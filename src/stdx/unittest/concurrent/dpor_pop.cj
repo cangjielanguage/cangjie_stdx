@@ -14,91 +14,64 @@ import std.collection.HashSet
 
 /**
  * The POP exploration core: a sequence-based OPTIMAL dynamic partial
- * order reduction — one explored window per Mazurkiewicz class of the
- * sync-key partial order, up to the duplicate classes the post-hoc
- * block-detection windows still explore, with polynomial bookkeeping
- * (Abdulla, Atig, Das, Jonsson, Sagonas, "Parsimonious Optimal
- * Dynamic Partial Order Reduction", CAV 2024).
+ * order reduction with polynomial bookkeeping (Abdulla, Atig, Das,
+ * Jonsson, Sagonas, "Parsimonious Optimal Dynamic Partial Order
+ * Reduction", CAV 2024) — one explored window per Mazurkiewicz class of
+ * the sync-key partial order, up to the duplicate classes the post-hoc
+ * block-detection windows still explore.
  *
- * POP in engine terms: one closed segment = one POP event; a RACE is a
+ * In engine terms one closed segment is one POP event; a RACE is a
  * dependent, different-actor, happens-before-ADJACENT segment pair (Def
- * 5); reversing a race (e, e′) of a recorded window E = E1·e·E2 means
- * re-executing E1, then the SCHEDULE σ = e′↓E2 (the events of E2 that
- * happen-before e′, in recorded order, with e′ as the schedule head —
- * Def 4), then continuing with the default policy. The parsimony
- * conditions (Defs 6-7) drop races whose reversal would revisit an
- * already-explored execution — e must not be inside an embedded
- * schedule, and e′ must be FRESH (a schedule head itself, with every
- * schedule head between e and e′ hb-preceding it).
+ * 5); reversing a race (e, e′) of a recorded window E = E1·e·E2 re-executes
+ * E1, then the SCHEDULE σ = e′↓E2 (the events of E2 that happen-before
+ * e′, in recorded order, with e′ as the head — Def 4), then continues
+ * with the default policy. The parsimony conditions (Defs 6-7) drop
+ * reversals that would revisit an explored execution: e must not be
+ * inside an embedded schedule, and e′ must be FRESH (a schedule head
+ * that every head between e and e′ hb-precedes).
  *
- * Driver shape: POP's recursive Explore(E) made iterative over a task
- * stack. One window materializes a whole continuation
- * chain: the task's pinned prefix (its guide) realizes the node
- * E1·σ, and the fresh tail is the node's line-13 continuation chain —
- * so races are detected BATCHED, post-run, for every position from the
- * node's last event (the σ head) through the end of the recorded
- * window. Subtrees share no state, so batching constructs exactly the
- * σ's the eager recursion would, in fewer window executions.
+ * POP's recursive Explore(E) is iterative here, over a task stack. One
+ * window materializes a whole continuation chain: the pinned prefix (the
+ * task's guide) realizes the node E1·σ, the fresh tail is the node's
+ * line-13 continuation chain, and races are detected BATCHED, post-run,
+ * from the node's last event (the σ head) through the window's end. The
+ * batch constructs exactly the σ's the eager recursion would.
+ * Decision 0 is the initial release and decision k ≥ 1 closes segment
+ * k-1, so a guide has one entry per node segment: entry k pins decision k.
  *
- * Prefix realization: the decision↔segment mapping is linear —
- * decision 0 is the initial release (closing nothing) and every
- * decision k ≥ 1 closes segment k-1, so segment j starts at decision j's
- * pick. A task's guide therefore has exactly one entry per node
- * segment: entry k pins decision k. Entries are Keep (an op-boundary
- * keep), Grant (a token move), or Strand (the ordered -1 transfer pick
- * — the quiescence wake path: virtual-timer fire, then drain push),
- * chosen per the recorded window so the prefix replays faithfully.
- *
- * The sleep-set characterization (dpor_pop_sschar.cj) is on by
- * default: line-7 checks skip reversal children whose σ would complete
- * a sleeping read schedule (no window wasted), and a fresh-position
- * block (Algorithm 1 line 13, detected post-hoc by the driver's
- * replay) cuts the duplicate tail's race processing and pushes one
- * sibling per blocked continuation candidate
- * (DporWindowConfig.sleepCharMode = Off disables the
- * characterization: complete and sound, exploring the duplicate
- * classes of compatible read schedules). The remaining duplicate
- * cost: each blocked continuation still runs to window completion
- * (the complete-and-discard fallback — one wasted window per blocked
- * candidate, no runtime abort machinery).
+ * The sleep-set characterization (dpor_pop_sschar.cj) is on by default:
+ * the line-7 check skips reversal children whose σ would complete a
+ * sleeping read schedule, and a fresh-position block (Algorithm 1 line
+ * 13, detected post-hoc by the driver's replay) cuts the duplicate tail's
+ * race processing and pushes one sibling per blocked candidate (which
+ * still runs to completion: complete-and-discard, one wasted window each).
+ * ScenarioBuilder.sleepCharMode = Off disables it (complete and sound,
+ * exploring the duplicate classes of compatible read schedules).
  */
 
 /**
  * One task of the DFS stack: a POP node E1·σ realized as a pinned
- * decision prefix, plus the schedule markings of its prefix positions
- * (which events of the node are inside an embedded schedule —
- * `marks` — and which are schedule HEADS — `heads`; the parsimony
- * conditions are lookups over these), the sleep-set characterizations
- * created along the path, and the continuation-chain state.
+ * decision prefix (`guide`), with the schedule markings of its prefix
+ * positions (`marks`: inside an embedded schedule; `heads`: a schedule
+ * head — the parsimony conditions are lookups over these), the path's
+ * sleep-set expressions (`schedExprs`, kept pristine) and the chain state.
  *
- * `guide` has exactly `guide.size` entries pinning decisions
- * 0..guide.size-1, reproducing the node's first `guide.size` segments
- * (the guide's length IS the node's event count: E1's segments plus
- * σ's); the fresh tail starts at decision `guide.size`, which closes
- * the schedule head. Everything past the prefix is unmarked.
+ * `guide` has exactly `guide.size` entries: its length IS the node's
+ * event count (E1's segments plus σ's); the fresh tail starts at decision
+ * `guide.size`, which closes the schedule head; past the prefix, unmarked.
  *
- * `schedExprs`: the schedule-expression sets created for
- * the σ-blocks along the path (pristine — never mutated; a window's
- * replay injects clones when it passes the anchored head event). A
- * block's characterization dies with the path: entries whose heads a
- * later reversal dropped never inject.
+ * `checkFrom` is the first prefix position the sleep-set block check
+ * applies to: a reversal child's prefix is pre-vetted (E1 by the
+ * ancestor windows, σ by the line-7 check), so it checks from
+ * `guide.size`; a BLOCKED-CONTINUATION sibling pins an unvetted candidate
+ * segment, so it checks from the blocked position.
  *
- * `checkFrom`: the first prefix position whose sleep-set block check
- * applies. A reversal child's whole prefix is pre-vetted (E1 by the
- * ancestor windows, σ by the line-7 check at construction), so it
- * checks from `guide.size`; a BLOCKED-CONTINUATION sibling pins its
- * candidate segment unvetted, so it checks from the blocked position.
- *
- * `excluded`: the tried-and-blocked continuation candidates at this
- * task's chain decision (`excludedAt` — the blocked segment's start
- * decision): each blocked sibling excludes its own blocked actor and
- * inherits the exclusions, so the candidate chain monotonically
- * exhausts the enabled set (the termination argument: POP's line-13
- * "try the next unblocked enabled event", post-hoc). The list applies
- * only at exactly that decision: a block landing at a different
- * decision starts a fresh chain there, because an actor never
- * tried-and-blocked at the new decision must stay a candidate (skipping
- * it would silently drop its continuation classes).
+ * `excluded` lists the tried-and-blocked continuation candidates at the
+ * chain decision `excludedAt`: each blocked sibling excludes its own
+ * actor and inherits the list, so the chain monotonically exhausts the
+ * enabled set (the termination argument: POP's line-13 "try the next
+ * unblocked enabled event", post-hoc). The list applies ONLY at exactly
+ * that decision: an actor never tried at another one must stay a candidate.
  */
 internal class DporPopTask {
     internal let guide: Array<DporGuideEntry>
@@ -108,8 +81,7 @@ internal class DporPopTask {
     internal let checkFrom: Int64
     internal let excluded: ArrayList<Int64> = ArrayList<Int64>()
     /** The chain decision the exclusions were established at (the
-     * blocked segment's start decision); -1 when the list is empty.
-     * The list may only filter candidates at exactly this decision. */
+     * blocked segment's start decision); -1 when the list is empty. */
     internal let excludedAt: Int64
 
     internal init(guide!: Array<DporGuideEntry>, marks!: Array<Bool>, heads!: Array<Bool>,
@@ -145,20 +117,14 @@ internal struct DporPopRace {
 
 /**
  * The per-window analysis context: the happens-before relation over the
- * window's segments, restricted to NOTABLE segments (those carrying at
- * least one sync-key note or a spawn-edge endpoint — the only segments
- * that can bound, witness or be bounded by an hb edge; note-less
- * segments are program-order-transparent and never adjacency
- * witnesses: their only non-po incidence is spawn endpoints, which are
- * notable by definition, and any hb path through them collapses to a
- * direct same-actor edge).
+ * window's segments, restricted to NOTABLE segments (those carrying a
+ * sync-key note or a spawn-edge endpoint — the only segments that can
+ * bound, witness or be bounded by an hb edge; note-less ones never do).
  *
  * hb edges: same-actor pairs (program order), DEPENDENT note pairs
- * (`dporNotesDependent`, at least one write-class touch — POP's
- * same-variable/at-least-one-write rule), and spawn edges (the
- * spawner's in-progress segment into the child's first segment). All
- * edges are forward in recorded order, so hb ⊆ recorded order and the
- * transitive closure stays triangular.
+ * (`dporNotesDependent`, POP's same-variable/at-least-one-write rule) and
+ * spawn edges. All point forward in recorded order, so hb ⊆ recorded
+ * order and the transitive closure stays triangular.
  */
 internal class DporPopHb {
     private let n: Int64
@@ -166,16 +132,11 @@ internal class DporPopHb {
     private let notableArr: Array<Bool>
     private let nidx: Array<Int64>
     private let nposArr: ArrayList<Int64>
-    // The happens-before closure over the notable segments as BITSET
-    // rows (row tp: bit tq set iff tp →hb tq) plus the transposed
-    // columns (col tq: bit tp set iff tp →hb tq). Every edge points
-    // forward in the recorded order (program order, recorded-order
-    // dependence, spawn), so descending-position propagation computes
-    // the closure in one linear pass over the direct edges, and a bit
-    // AND answers adjacency. The bitset form matters for fair-mode
-    // spin-storm windows: the starvation threshold caps an obstructed
-    // spin at ~10k grid polls, each closing a notable segment — this
-    // form is O(m²/64) words and near-linear time.
+    // The hb closure over the notable segments as BITSET rows (row tp: bit
+    // tq set iff tp →hb tq) and transposed columns. Descending propagation
+    // computes the closure in one pass; a bitset AND answers adjacency.
+    // The bitset form keeps fair-mode spin-storm windows (~10k notable spin
+    // segments) at O(m²/64) words and near-linear time.
     private let hbRows: Array<Array<UInt64>>
     private let hbCols: Array<Array<UInt64>>
     private let words: Int64
@@ -192,10 +153,8 @@ internal class DporPopHb {
             }
             j += 1
         }
-        // Spawn endpoints (resolved to positions; both endpoints of an
-        // edge are notable even when the segments carry no notes — a
-        // spawned child's first segment really sits between the spawner
-        // and the child's later segments in hb).
+        // Spawn endpoints are notable even when note-less: the child's
+        // first segment sits in hb between the spawner and its later ones.
         let lastSeen = HashMap<Int64, Int64>() // cjlint-ignore !G.VAR.02 the variable threads state across loop/algorithm iterations (accumulator or framework context); narrowing its scope would change semantics
         nextNotableArr = Array<Int64>(n, { _ => -1 })
         var e: Int64 = 0
@@ -211,10 +170,8 @@ internal class DporPopHb {
             }
             e += 1
         }
-        // For note-less x: the next notable segment of x's actor after
-        // it — x's only hb exit. (Backward scan with the last notable
-        // position seen per actor. Runs before the closure loops below:
-        // every member must be initialized before member access.)
+        // For note-less x: the next notable segment of its actor — x's
+        // only hb exit (backward scan, done before the closure loops).
         j = n - 1
         while (j >= 0) {
             if (notableArr[j]) {
@@ -225,7 +182,6 @@ internal class DporPopHb {
             }
             j -= 1
         }
-        // Compact the notable positions.
         nidx = Array<Int64>(n, { _ => -1 })
         nposArr = ArrayList<Int64>()
         j = 0
@@ -241,16 +197,13 @@ internal class DporPopHb {
         words = wordCount
         hbRows = Array<Array<UInt64>>(m, { _ => Array<UInt64>(wordCount, { _ => 0u64 }) })
         hbCols = Array<Array<UInt64>>(m, { _ => Array<UInt64>(wordCount, { _ => 0u64 }) })
-        // The direct edges, as bit sets plus out-lists (the propagation
-        // pass below ORs whole rows along the lists).
+        // Direct edges as bit sets plus out-lists (for the closure pass).
         let outEdges = ArrayList<ArrayList<Int64>>(m, { _ => ArrayList<Int64>() })
         let addEdge = { tp: Int64, tq: Int64 =>
             hbRows[tp][tq / 64] = hbRows[tp][tq / 64] | (1u64 << (tq % 64))
             outEdges[tp].add(tq)
         }
-        // Program order: CONSECUTIVE notable segments of one actor —
-        // program order is transitive, so the chain's closure (the
-        // propagation below) covers every same-actor pair.
+        // Program order: consecutive notable segments of one actor.
         let lastOf = HashMap<Int64, Int64>() // actor -> notable index // cjlint-ignore !G.VAR.02 the variable threads state across loop/algorithm iterations (accumulator or framework context); narrowing its scope would change semantics
         var t: Int64 = 0
         while (t < m) {
@@ -263,14 +216,9 @@ internal class DporPopHb {
             t += 1
         }
         // Dependence: dependent note pairs in recorded order (same-actor
-        // pairs are covered by program order). Enumerated per ORDERED
-        // actor pair over per-actor notable-index lists: only cross-actor
-        // pairs can be dependent, and a fair-mode spin-storm window's
-        // ~10k same-actor spin segments would make an all-pairs scan an
-        // O(m²) loop that mostly skips. The dependence oracle
-        // (dporNotesDependent, key identity) decides each candidate
-        // pair, so the enumeration affects only the cost, never the
-        // edge set.
+        // pairs are covered by program order), enumerated per ordered
+        // actor pair: a fair-mode spin-storm window's ~10k same-actor
+        // spin segments would make an all-pairs scan mostly skips.
         var actorCount: Int64 = 0
         for (seg in segs) {
             if (seg.actor + 1 > actorCount) {
@@ -301,7 +249,6 @@ internal class DporPopHb {
             }
             aa += 1
         }
-        // Spawn edges.
         e = 0
         while (e < Int64(data.spawnEdges.size)) {
             let edge = data.spawnEdges[e]
@@ -312,9 +259,9 @@ internal class DporPopHb {
             }
             e += 1
         }
-        // The transitive closure: process the notable indices in
-        // DESCENDING order — every edge points to a higher index, so
-        // each out-neighbor's row is already final; OR it in.
+        // The transitive closure: process notable indices in DESCENDING
+        // order — every edge points to a higher index, so each
+        // out-neighbor's row is already final; OR it in.
         var tp: Int64 = m - 1
         while (tp >= 0) {
             for (b in outEdges[tp]) {
@@ -328,7 +275,6 @@ internal class DporPopHb {
             }
             tp -= 1
         }
-        // The transpose (adjacency's AND needs the column form).
         tp = 0
         while (tp < m) {
             var w: Int64 = 0
@@ -349,13 +295,11 @@ internal class DporPopHb {
         }
     }
 
-    /** Is the position a notable segment? */
     internal func notable(pos: Int64): Bool {
         return notableArr[pos]
     }
 
-    /** The notable positions in ascending order (the scan's candidate
-     * source — see recordWindow's Phase 1). */
+    /** The notable positions in ascending order. */
     internal func notablePositions(): ArrayList<Int64> {
         return nposArr
     }
@@ -367,13 +311,11 @@ internal class DporPopHb {
         return ((hbRows[ta][tb / 64] >> (tb % 64)) & 1u64) == 1u64
     }
 
-    /** hb from any position x (note-less included) to a notable
-     * position q, for x < q: a note-less x reaches anything only
-     * through its actor's next notable segment; same-actor is program
-     * order outright. hb is a subset of the recorded order, so x ≥ q is
-     * never hb — the same-actor branch would otherwise claim it (both
-     * call sites pass x < q; the guard keeps a mis-resolved reference
-     * from turning an order inversion into a false happens-before). */
+    /** hb from any position x (note-less included) to a notable position
+     * q, for x < q: a note-less x reaches anything only through its
+     * actor's next notable segment; same-actor is program order. Since
+     * hb ⊆ recorded order, x ≥ q is never hb; the guard keeps a
+     * mis-resolved reference from creating a false happens-before. */
     internal func hbTo(x: Int64, q: Int64): Bool {
         if (notableArr[x]) {
             let ta = nidx[x]
@@ -395,13 +337,11 @@ internal class DporPopHb {
         return ((hbRows[ta][tq / 64] >> (tq % 64)) & 1u64) == 1u64
     }
 
-    /** Are notable p and q hb-ADJACENT (no notable r strictly between
-     * with p →hb r →hb q)? Every edge points forward in the recorded
-     * order, so row p's set bits are all > p and column q's are all
-     * < q: the AND of the row and the column is exactly the set of
-     * intermediate witnesses (empty — all-zero words — iff adjacent).
-     * Note-less r never witnesses: its only non-po incidence would be
-     * a spawn endpoint, and those are notable. */
+    /** Are notable p and q hb-ADJACENT (no notable r with p →hb r →hb q
+     * strictly between)? Every edge points forward in recorded order, so
+     * row p's set bits are all > p and column q's all < q: their AND is
+     * exactly the set of intermediate witnesses (all-zero iff adjacent).
+     * A note-less r never witnesses (spawn endpoints are notable). */
     internal func adjacent(p: Int64, q: Int64): Bool {
         let tp = nidx[p] // cjlint-ignore !G.VAR.02 the variable threads state across loop/algorithm iterations (accumulator or framework context); narrowing its scope would change semantics
         let tq = nidx[q] // cjlint-ignore !G.VAR.02 the variable threads state across loop/algorithm iterations (accumulator or framework context); narrowing its scope would change semantics
@@ -416,8 +356,8 @@ internal class DporPopHb {
     }
 }
 
-/** The position of actor's ordinal-th segment in the window (-1 when
- * absent — an aborted spawner's open segment, for instance). */
+/** The position of actor's ordinal-th segment in the window, or -1 when
+ * absent (an aborted spawner's open segment, for instance). */
 internal func dporFindSegmentPos(data: DporRunData, actor: Int64, ordinal: Int64): Int64 {
     var j: Int64 = 0
     while (j < Int64(data.segments.size)) {
@@ -430,9 +370,8 @@ internal func dporFindSegmentPos(data: DporRunData, actor: Int64, ordinal: Int64
     return -1
 }
 
-/** Does the guide entry faithfully realize the recorded decision? (The
- * driver's prefix-replay verification: a window whose pinned decisions
- * do not reproduce the parent's picks diverged.) */
+/** Does the guide entry faithfully realize the recorded decision? The
+ * prefix-replay verification: a mismatch means the window diverged. */
 internal func dporGuideMatchesDecision(e: DporGuideEntry, d: DporDecisionData): Bool {
     match (e) {
         case Keep => d.chosen < 0 && d.kind == Switch
@@ -459,12 +398,10 @@ internal func dporGuideDebugString(entries: Array<DporGuideEntry>): String {
     return s
 }
 
-/** The pushed-task signature (S3 duplicate suppression): the pinned
- * replay (guide), the parsimony markings, the vetting point and the
- * sibling exclusions with their chain anchor — everything that shapes
- * the task's own window except the sleep-set expressions (a
- * signature-identical task re-runs the same schedule; see
- * DporPopDriver.pushedSigs). */
+/** The pushed-task signature (S3 duplicate suppression, see
+ * DporPopDriver.pushedSigs): the pinned replay, the parsimony markings,
+ * the vetting point and the sibling exclusions with their chain anchor —
+ * everything that shapes the task's window but the sleep-set expressions. */
 internal func dporTaskSig(t: DporPopTask): String {
     var s = dporGuideDebugString(t.guide)
     s += "|"
@@ -496,21 +433,16 @@ internal func dporTaskSig(t: DporPopTask): String {
 
 /**
  * The guide entry that starts a schedule event, given the kind of the
- * decision that closes the previous schedule event (or E1's last
- * segment) and that decider's actor:
- *  - an op-boundary close (Switch) keeps or preempts: same actor →
- *    Keep, other → Grant;
+ * decision closing the previous schedule event (or E1's last segment)
+ * and that decider's actor:
+ *  - an op-boundary close (Switch): same actor → Keep, other → Grant;
  *  - a release close (Unlock/Release/Notify/NotifyAll) leaves the
  *    releaser Gated and competing: Grant either way;
- *  - a fair-yield close keeps the holder running when the next event
- *    is its own (the ordered -1) or grants the other;
+ *  - a fair-yield close: Strand when the next event is the holder's own
+ *    (the ordered -1), Grant otherwise;
  *  - a park/exit close (Block/Wait/Done/Complete) leaves the decider
  *    ungrantable, so the entry repeats the PARENT's recorded start
- *    mechanism for the target: Grant when the parent's start granted
- *    it (its gating wake happened in E1 or an earlier schedule event
- *    and replays), Strand when the parent's start itself stranded and
- *    the quiescence wake (the virtual-timer fire, then the drain push)
- *    produced it.
+ *    mechanism for the target (see the park/exit branch below).
  */
 internal func dporSigmaEntry(prevCloseKind: PctEventKind, prevActor: Int64,
     targetActor: Int64, parentStart: ?DporDecisionData): DporGuideEntry {
@@ -530,99 +462,64 @@ internal func dporSigmaEntry(prevCloseKind: PctEventKind, prevActor: Int64,
         }
         return Grant(targetActor)
     }
-    // A park or exit close: the decider is not grantable — repeat the
-    // PARENT's recorded start mechanism for the target. The same-actor
-    // case is NOT special: the waker of a resumed park can be the
-    // RACE's own earlier event e (which σ drops — an unrealizable
-    // branch under the park model); Grant then fails the runtime's
-    // isGated validation and abandons the guide, dropping the branch
-    // cleanly instead of hanging the window on a Strand with gated
-    // actors (the park-model analogue of POP's spin-read alternatives,
-    // which a parked actor cannot realize).
+    // A park or exit close: the decider is not grantable, so repeat the
+    // PARENT's recorded start mechanism. The same-actor case is NOT
+    // special: the waker of a resumed park can be the race's own earlier
+    // event e (dropped by σ — an unrealizable branch under the park
+    // model); Grant then fails the runtime's isGated validation and
+    // abandons the guide cleanly, not hanging on a Strand with gated
+    // actors (the park analogue of POP's spin-read alternatives).
     match (parentStart) {
         case Some(d) =>
             if (d.chosen >= 0) {
-                // The parent's start granted the target (a wake in E1
-                // or an earlier schedule event flipped it): the grant
-                // replays it, and the runtime's isGated check is exactly
-                // the realizability filter.
+                // The parent's start granted the target, and replays; the
+                // runtime's isGated check is the realizability filter.
                 return Grant(targetActor)
             }
             if (d.kind == Switch) {
-                // Proven unreachable for this configuration (the
-                // parent's flow would put a same-actor predecessor
-                // here); Grant is the safe fallback either way.
+                // Proven unreachable here; Grant is safe either way.
                 return Grant(targetActor)
             }
         case None => ()
     }
-    // The parent's start itself stranded: the quiescence wake (the
-    // virtual-timer fire, then the drain push) produced the target.
+    // The parent's start stranded: the quiescence wake produced the target.
     return Strand
 }
 
 /**
- * The POP driver: the task-stack DFS over windows.
- *
- * `nextTask` pops the deepest-pending reversal branch; the driver's
- * caller runs the window (the runDporWindowStepped lifecycle) and
- * returns the recorded `DporRunData`, which `recordWindow` reduces:
- * divergence handling (faithful-prefix verification; storm-diverged
- * windows are salvaged as their actual executions), the window's
- * happens-before analysis, then the parsimonious race scan pushing a
- * child task per reversal.
- *
- * A pruned-by-switch-bound child (its pinned guide plans more Grants
- * than the bound) is dropped and counted — `prunedCount() > 0` reports
- * depthPruned, and exhaustion is only reported when nothing was
- * pruned.
+ * The POP driver: the task-stack DFS over windows. `nextTask` pops the
+ * deepest-pending branch; the caller (the DporEngine.run loop) runs the
+ * window and returns its `DporRunData`, which `recordWindow` reduces
+ * (divergence handling, hb analysis, race scan, one child per reversal).
+ * A switch-bound-pruned child is counted: `prunedCount() > 0` reports
+ * depthPruned, and exhaustion is reported only when nothing was pruned.
  */
 internal class DporPopDriver {
     private let stack = ArrayList<DporPopTask>()
     private let switchBound: Int64
-    // The sleep-set characterization's kill switch
-    // (DporWindowConfig.sleepCharMode): false disables it — complete
-    // and sound, exploring the duplicate classes of compatible read
-    // schedules.
+    // Sleep-set characterization kill switch
+    // (ScenarioBuilder.sleepCharMode).
     private let sleepChar: Bool
-    // Diagnostics.
     private var windows: Int64 = 0
     private var racesSeen: Int64 = 0
     private var parsimonious: Int64 = 0
     private var pushed: Int64 = 0
     private var pruned: Int64 = 0
     private var diverged: Int64 = 0
-    // Windows whose guide was abandoned mid-run and whose node became
-    // the ACTUAL (storm-diverged) execution — the salvage path in
-    // recordWindow. Their races are scanned and their children pushed
-    // from the recorded data, like any window.
+    // Windows salvaged in recordWindow (guide abandoned mid-run).
     private var salvaged: Int64 = 0
-    // S3 duplicate suppression: a salvaged window re-derives the races
-    // of the trajectory it actually ran — which, when its σ derailed
-    // at the first entry, is the PARENT's own order — so its pushes
-    // can reproduce tasks the tree already ran. Every push
-    // registers its task signature; a SALVAGED window's duplicate push
-    // is skipped (a faithful window's never is — byte-identical
-    // exploration for every scenario that never diverges). The
-    // signature pins the replay (guide, markings, vetting point,
-    // sibling exclusions) — everything except the sleep-set
-    // expressions: a signature-identical task re-runs the same
-    // schedule, so its classes are collected; only its reduction could
-    // differ, and a reduction of the same data re-derives the same
-    // reversal guides.
+    // S3 duplicate suppression: a salvaged window can re-derive tasks the
+    // tree already ran (its actual execution may be the parent's order), so
+    // every push registers its task signature (dporTaskSig) and a SALVAGED
+    // window's duplicate push is skipped — a faithful window's never is.
     private let pushedSigs = HashSet<String>()
     private var dupSkipped: Int64 = 0
     private var maxStack: Int64 = 0
-    // Sleep-characterization diagnostics: children skipped by the
-    // line-7 check (the reversal itself would complete a sleeping
-    // schedule — no window wasted) and windows whose fresh continuation
-    // completed a sleeping schedule (the tail explored a duplicate
-    // class; its race processing was cut and a sibling pushed).
+    // Sleep-characterization diagnostics: children skipped by the line-7
+    // check, and windows whose fresh tail completed a sleeping schedule.
     private var sleepSkipped: Int64 = 0
     private var sleepBlocked: Int64 = 0
-    // Obstruction rescue branches pushed (one child per recorded
-    // obstruction × gated peer — the planned peer-grant at the streak
-    // point; the throw marked the dead-end branch of the same node).
+    // Obstruction rescue branches pushed.
     private var rescuePushes: Int64 = 0
 
     internal init(switchBound!: Int64 = -1, sleepChar!: Bool = true) {
@@ -637,16 +534,13 @@ internal class DporPopDriver {
     }
 
     /** Windows dropped as diverged (determinism-contract violations and
-     *  structural failures — the diverged sites of recordWindow): a
-     *  non-zero count means the exploration is incomplete, so it gates
-     *  the report's `exhausted`. */
+     * structural failures): non-zero means the exploration is incomplete,
+     * so it gates the report's `exhausted`. */
     internal func divergedCount(): Int64 {
         return diverged
     }
 
-    /** Child reversals skipped by the line-7 sleep check (each would
-     *  have completed a sleeping schedule — sound skipping, reported for
-     *  exploration diagnostics). */
+    /** Child reversals skipped by the line-7 sleep check (sound). */
     internal func sleepSkippedCount(): Int64 {
         return sleepSkipped
     }
@@ -659,8 +553,7 @@ internal class DporPopDriver {
             "sleepSkipped=${sleepSkipped} sleepBlocked=${sleepBlocked} rescues=${rescuePushes}"
     }
 
-    /** The next task to run, or None when the stack (and so the
-     * exploration) is exhausted. */
+    /** The next task to run, or None when the exploration is exhausted. */
     internal func nextTask(): ?DporPopTask {
         if (Int64(stack.size) == 0) {
             return None
@@ -670,83 +563,48 @@ internal class DporPopDriver {
     }
 
     /**
-     * Reduce one completed window: verify the pinned prefix replayed,
+     * Reduce one completed window: verify that the pinned prefix replayed,
      * then scan the parsimonious races of the node and its continuation
      * chain, pushing one child task per reversal.
      *
-     * Divergence handling: a window whose guide derailed is SALVAGED,
-     * not dropped — the node's data becomes the actual execution. Two
-     * derailment shapes reach the same salvage: (1) an entry failed to
-     * apply and the guide was abandoned (a storm-diverged run — the
-     * pinned σ was unrealizable under the token protocol's liveness
-     * rules, and the fair-mode recovery inserted decisions the prefix
-     * never had); (2) an entry was consumed at a differently-shaped
-     * decision without abandonment (the pick cases that "never planned"
-     * an entry — a Strand at an op boundary — silently apply it), and
-     * the guide-decision match check catches the first mismatch. In
-     * both, the pinned prefix is everything up to the divergence point
-     * (verified against the recorded picks — a failure in shape 1's
-     * applied prefix is a real determinism-contract violation, counted
-     * in `diverged`); everything past it is fresh tail, and the normal
-     * scan/push machinery runs over the recorded data unchanged. A
-     * misaligned decision log, or a faithful-shape run that ended
-     * before the pinned prefix did, is a genuine contract violation —
-     * dropped and counted in `diverged`.
+     * Divergence handling: a window whose guide derailed is SALVAGED, not
+     * dropped — the node's data becomes the actual execution: the pinned
+     * prefix is everything up to the divergence point (verified against
+     * the recorded picks), the rest is fresh tail, and the normal
+     * scan/push machinery runs over the recorded data. A misaligned
+     * decision log, a failed verification or a run that ended before the
+     * pinned prefix did is dropped and counted in `diverged`.
      *
-     * Races with the second event inside the matched prefix (other than
-     * the schedule head) were already processed in the ancestor windows
-     * where those events were fresh or heads; the scan therefore starts
-     * at the node's last event (faithful windows) or at the divergence
-     * point (salvaged windows — the first position whose event was
-     * started by a fresh decision; everything below it matched the
-     * ancestor's trajectory position-for-position).
+     * The scan starts at the node's last event (the schedule head) or at
+     * the divergence point of a salvaged window: races with the second
+     * event below it were already processed in the ancestor windows.
      *
-     * Salvaged windows deduplicate their pushes (S3, see pushedSigs):
-     * the actual execution can be the parent's own order (a σ that
-     * derailed at its first entry), whose races re-derive tasks the
-     * tree already pushed.
-     *
-     * Phase order: the races are collected first, then the
-     * sleep-set characterization is replayed over the recorded window
-     * (from the root's empty state, injecting the task-carried
-     * expressions at their anchored heads — the state after each
-     * prefix position is a pure function of the path, so no
-     * trajectory is carried), then each child is checked (Algorithm 1
-     * line 7: a reversal whose σ would complete a sleeping read
-     * schedule is skipped) and constructed (MkSchedChar adds the
-     * created expressions to the child), and finally a fresh-position
-     * block (line 13, post-hoc) cuts the race processing at the
-     * blocked position and pushes one sibling with the next candidate
-     * continuation there.
+     * Phases: collect the races; replay the sleep-set characterization;
+     * push the reversal children (Algorithm 1 line 7 skips a reversal
+     * whose σ would complete a sleeping read schedule); on a fresh-position
+     * block (line 13, post-hoc) push one sibling; push the rescue branches.
      */
     internal func recordWindow(task: DporPopTask, data: DporRunData): Unit { // cjlint-ignore !G.FUN.01 single cohesive algorithm block; splitting it would scatter the invariant across helpers without simplifying any step
         windows += 1
         let L = Int64(task.guide.size)
         let n = Int64(data.segments.size)
-        // Data-integrity guard, either path: the decision log must cover
-        // every segment. A misaligned log is a recording bug —
-        // investigated, never salvaged.
+        // Data-integrity guard: the decision log must cover every segment.
+        // A misaligned log is a recording bug — never salvaged.
         if (Int64(data.decisions.size) < n) {
             diverged += 1
             return
         }
-        // The effective task and prefix length: what the scan and the
-        // child construction below may treat as pinned. Faithful
-        // windows: the task itself. Salvaged windows: the task clamped
-        // to the matched prefix (below).
+        // The effective task and prefix length: the task itself (faithful
+        // window) or the task clamped to the matched prefix (salvaged).
         var effTask = task
         var effL = L
         var salvagedNow = false
         // The divergence point: the first position whose recorded event
-        // the guide did not produce. Either shape below leaves the same
-        // invariant: positions [0, at) matched the ancestor's trajectory
-        // position-for-position (verified against the recorded picks);
-        // positions [at, n) are the actual execution's fresh tail.
+        // the guide did not produce ([0, at) matched, [at, n) fresh tail).
         var at: Int64 = -1
         if (data.guideAbandoned) { // cjlint-ignore !G.FUN.01 nesting mirrors the linear match>for>if structure of the validation/exploration algorithm; each level performs one distinct step with an early exit, so flattening would obscure the flow
             // Shape 1 — an entry failed to apply and the guide died: the
-            // index of the failed entry (guidePos - 1, written by
-            // abandonGuide). The decision at it was made fresh.
+            // failed entry's index (guidePos - 1, written by abandonGuide).
             at = data.guideAbandonedAt
             if (at < 0) {
                 at = 0
@@ -754,10 +612,8 @@ internal class DporPopDriver {
             if (at > L) {
                 at = L
             }
-            // The applied prefix must still match its entries — the
-            // matched-trajectory claim the scan start and the markings'
-            // validity rest on. A failure here IS a determinism-contract
-            // violation: drop and count it.
+            // The applied prefix must still match its entries (the claim
+            // the scan and markings rest on) — else a real divergence.
             var k: Int64 = 0
             while (k < at) {
                 if (!dporGuideMatchesDecision(task.guide[k], data.decisions[k])) {
@@ -767,9 +623,8 @@ internal class DporPopDriver {
                 k += 1
             }
         } else {
-            // Faithful-shape window: the prefix must cover the run. A
-            // window that ended before the pinned prefix did is a
-            // structural failure — dropped, never salvaged.
+            // Faithful-shape window: the run must cover the pinned prefix,
+            // else it is a structural failure — dropped, never salvaged.
             if (n < L) {
                 diverged += 1
                 return
@@ -782,41 +637,27 @@ internal class DporPopDriver {
                 k += 1
             }
             if (k < L) {
-                // Shape 2 — a σ derailed WITHOUT abandonment: an entry
-                // was consumed at a differently-shaped decision (a
-                // Strand planned for a fair-yield, applied at an op
-                // boundary; a grant planned for a spin, applied at a
-                // park — the "never planned here" pick cases). The
-                // guide's tail records the intent, the decisions
-                // record the actual: the first mismatch IS the
-                // divergence point. Salvage there like shape 1.
+                // Shape 2 — a σ derailed WITHOUT abandonment: an entry was
+                // consumed at a differently-shaped decision (a Strand
+                // planned for a fair-yield, applied at an op boundary). The
+                // first mismatch IS the divergence point: salvage like 1.
                 at = k
             }
         }
         if (at >= 0) {
             // The salvage: the node's data becomes the ACTUAL execution.
-            // Clamp the task to the matched prefix — guide, markings and
-            // the vetting point describe the ancestor's trajectory only
-            // up to `at`; past it the recorded events are fresh tail —
-            // unmarked, unvetted, never scanned anywhere — so the
-            // clamped marks/heads leave them exactly that. The
-            // sleep-set expressions ride along unchanged: their anchors
-            // are (actor, ordinal)-keyed, so an anchor whose intended
-            // position diverged either matches the same logical event
-            // in the actual trajectory or never injects.
+            // Clamp the task to the matched prefix: past `at` the events
+            // are unmarked, unvetted fresh tail. The sleep-set expressions
+            // ride along unchanged — their anchors either match the same
+            // logical event in the actual trajectory or never inject.
             salvagedNow = true
             salvaged += 1
             let effGuide = Array<DporGuideEntry>(at, { i => task.guide[i] })
             let effMarks = Array<Bool>(at, { i => task.marks[i] })
             let effHeads = Array<Bool>(at, { i => task.heads[i] })
-            // The exclusion chain's anchor survives the clamp only when
-            // the chain decision is INSIDE the matched prefix (at >
-            // excludedAt): the salvaged trajectory replayed that
-            // decision, so the exclusions keep meaning "tried and
-            // blocked" there. At or past the divergence point the
-            // recorded decisions are a fresh execution, so the anchor
-            // is stale — reset it (the copied list then never applies:
-            // pushSibling only consults it at the anchor decision).
+            // The exclusion anchor survives only when the chain decision
+            // is inside the matched prefix (at > excludedAt): past the
+            // divergence point the decisions are a fresh execution.
             var effExcludedAt: Int64 = -1
             if (at > task.excludedAt) {
                 effExcludedAt = task.excludedAt
@@ -838,11 +679,7 @@ internal class DporPopDriver {
         let ctx = DporPopHb(data)
         var qStart: Int64 = 0
         if (salvagedNow) {
-            // The fresh tail begins AT the divergence point; scan from
-            // there. Positions below it matched the ancestor's
-            // trajectory position-for-position, so their second-event
-            // races were processed in the ancestor windows where those
-            // events were fresh or heads.
+            // The fresh tail starts at the divergence point: scan from it.
             qStart = effL
             if (qStart > n - 1) {
                 qStart = n - 1
@@ -851,10 +688,7 @@ internal class DporPopDriver {
             qStart = effL - 1 // the node's last event: the schedule head
         }
         // Phase 1: collect the parsimonious races (q descending, p
-        // ascending — the child push order). The candidate enumeration
-        // is per-actor (the same cross-actor-only rationale as the hb
-        // construction's dependence enumeration); the per-actor lists
-        // merge back into one global ascending p order.
+        // ascending — the push order; per-actor lists merged by cursor).
         let races = ArrayList<DporPopRace>()
         var actorCount: Int64 = 0
         for (seg in data.segments) {
@@ -870,8 +704,6 @@ internal class DporPopDriver {
         while (q >= qStart) { // cjlint-ignore !G.FUN.01 nesting mirrors the linear match>for>if structure of the validation/exploration algorithm; each level performs one distinct step with an early exit, so flattening would obscure the flow
             if (ctx.notable(q)) {
                 let qa = data.segments[q].actor // cjlint-ignore !G.VAR.02 the variable threads state across loop/algorithm iterations (accumulator or framework context); narrowing its scope would change semantics
-                // p ascending over the other actors' lists, merged by
-                // cursor (the global ascending order, cross-actor only).
                 let cursors = Array<Int64>(actorCount, { _ => 0 }) // cjlint-ignore !G.VAR.02 the variable threads state across loop/algorithm iterations (accumulator or framework context); narrowing its scope would change semantics
                 while (true) {
                     var best: Int64 = -1
@@ -897,19 +729,12 @@ internal class DporPopDriver {
                     cursors[best] += 1
                     let p = bestPos // cjlint-ignore !G.VAR.02 the variable threads state across loop/algorithm iterations (accumulator or framework context); narrowing its scope would change semantics
                     if (ctx.hbEdge(p, q)) {
-                        // Def 5: the adjacent hb edge must be a
-                        // DEPENDENCE edge. For a cross-actor pair,
-                        // adjacency forces a direct hb edge, and that
-                        // edge can be a SPAWN edge (the spawner's
-                        // in-progress segment into the child's first
-                        // segment) rather than a dependence edge — a
-                        // spawn-only pair is not a race (reversing it
-                        // revisits an already-explored class through a
-                        // wasted salvaged window). The conjunct is the
-                        // same dependence oracle the hb closure used
-                        // to add cross-actor dependence edges, so a
-                        // pair joined by both a spawn and a dependence
-                        // edge still races.
+                        // Def 5: the adjacent hb edge must be a DEPENDENCE
+                        // edge, not only a SPAWN edge — a spawn-only pair
+                        // is not a race (its reversal revisits an explored
+                        // class through a wasted salvaged window). Same
+                        // oracle as the closure, so a pair joined by both
+                        // still races.
                         if (ctx.adjacent(p, q) && dporNotesDependent(
                                 data.segments[p].keyNotes, data.segments[q].keyNotes)) {
                             racesSeen += 1
@@ -923,16 +748,11 @@ internal class DporPopDriver {
             }
             q -= 1
         }
-        // Phase 2: the sleep-set characterization replay — the state
-        // evolution along the recorded window, with snapshots at the
-        // collected races' E1 positions and the first fresh block.
+        // Phase 2: replay the sleep-set characterization over the window,
+        // snapshotting the state at the races' E1 positions.
         var blockPos: Int64 = -1
         let snaps = HashMap<Int64, ArrayList<DporSsExpr>>()
-        // The characterization inputs are window-constant: the
-        // fingerprint column and the replay context depend only on the
-        // recorded data and the hb relation, so they are built once
-        // here and threaded into every push (never rebuilt per push).
-        // `None`/empty when the characterization is off (then unused).
+        // Window-constant characterization inputs, threaded into every push.
         var histFps: Array<UInt64> = []
         var ssCtx: ?DporSsCtx = None
         if (sleepChar) {
@@ -978,11 +798,8 @@ internal class DporPopDriver {
             sleepBlocked += 1
             pushSibling(effTask, data, blockPos, salvagedNow)
         }
-        // Phase 5: the obstruction rescue branches — one child
-        // per recorded obstruction × gated peer. Only ThrowObstruction
-        // windows record obstructions (fair windows resolve walls their
-        // way and have none), so fair-mode and obstruction-free
-        // explorations are untouched.
+        // Phase 5: the obstruction rescue branches — one child per
+        // recorded obstruction × gated peer (fair windows record none).
         for (ob in data.obstructions) {
             for (peer in ob.peers) {
                 pushRescue(effTask, data, ob.decisionIndex, peer, salvagedNow)
@@ -991,13 +808,11 @@ internal class DporPopDriver {
     }
 
     /**
-     * The parsimony conditions (POP Defs 6-7) as lookups over the
-     * task's schedule markings and the window's hb:
-     *  (ii) e (the earlier event) is not inside any embedded schedule;
-     *  (iii) e′ is fresh: a marked e′ must be a schedule HEAD (only the
-     *       node's head position is marked among processed positions —
-     *       true by construction), and every schedule head between e
-     *       and e′ must hb-precede e′.
+     * The parsimony conditions (POP Defs 6-7) as lookups over the task's
+     * schedule markings and the window's hb: (ii) e (the earlier event)
+     * is not inside any embedded schedule; (iii) e′ is fresh — a marked
+     * e′ must be a schedule HEAD, and every schedule head between e and
+     * e′ must hb-precede e′.
      */
     private func parsimonyOk(task: DporPopTask, ctx: DporPopHb, p: Int64, q: Int64,
         L: Int64): Bool {
@@ -1017,14 +832,9 @@ internal class DporPopDriver {
         return true
     }
 
-    /**
-     * The E1 guide-prefix synthesis shared by every push: an array of
-     * `size` entries (default Keep) whose first `upto` positions replay
-     * the recorded decisions — Grant where a decision granted (chosen ≥ 0),
-     * Keep where the holder continued through its own op boundary (a
-     * Switch close), Strand at every other close (the park/exit strands a
-     * guide can abandon on).
-     */
+    /** The E1 guide-prefix synthesis shared by every push: `size` entries
+     * (default Keep) whose first `upto` positions replay the recorded
+     * decisions — Grant where one granted, Keep at a Switch, else Strand. */
     private func dporGuidePrefix(data: DporRunData, size: Int64,
         upto: Int64): Array<DporGuideEntry> {
         let entries = Array<DporGuideEntry>(size, { _ => Keep })
@@ -1043,9 +853,8 @@ internal class DporPopDriver {
         return entries
     }
 
-    /** The switch bound (see DporWindowConfig.switchBound): a guide
-     *  whose Grant count exceeds the bound is pruned — the bound is
-     *  per-schedule, -1 disables it. */
+    /** The switch bound (see ScenarioBuilder.switchBound; per schedule,
+     * -1 disables it): a guide whose Grant count exceeds it is pruned. */
     private func exceedsSwitchBound(entries: Array<DporGuideEntry>): Bool {
         if (switchBound < 0) {
             return false
@@ -1060,14 +869,10 @@ internal class DporPopDriver {
         return grants > switchBound
     }
 
-    /**
-     * The shared push tail (S3, see pushedSigs): register the task's
-     * signature; a salvaged window's re-derivation of an already-pushed
-     * task is skipped when `dedup` is set. Returns false when the
-     * duplicate was skipped (the caller must not push); on true the task
-     * is on the stack, with `pushed` and the stack high-water mark
-     * updated.
-     */
+    /** The shared push tail (S3, see pushedSigs): register the signature
+     * and push. With `dedup` (a salvaged window) an already-pushed task is
+     * skipped. Returns false when skipped (nothing pushed), true when the
+     * task is on the stack and `pushed`/`maxStack` were updated. */
     private func pushTask(child: DporPopTask, dedup: Bool): Bool {
         let tsig = dporTaskSig(child)
         if (pushedSigs.contains(tsig)) {
@@ -1087,22 +892,20 @@ internal class DporPopDriver {
     }
 
     /**
-     * Reverse one parsimonious race (e, e′) = (p, q): build σ = e′↓E2
-     * (the hb-predecessors of e′ after e, plus e′), synthesize the
-     * child's pinned guide (E1's recorded picks, then one entry per σ
-     * event), run the line-7 check (UpdSeq(σ, SSChar[E1]) — a reversal
-     * whose σ would complete a sleeping read schedule is skipped: the
-     * child never runs), create the schedule expressions for σ
-     * (MkSchedChar — they ride with the child), mark the child's
-     * prefix (E1 inherits the markings; the σ block is in-schedule
-     * with e′ as the head), and push it — unless the guide exceeds
-     * the switch bound (counted as pruned).
+     * Reverse one parsimonious race (e, e′) = (p, q): build σ = e′↓E2 (the
+     * hb-predecessors of e′ after e, plus e′), synthesize the child's
+     * pinned guide (E1's recorded picks, then one entry per σ event), run
+     * the line-7 check (UpdSeq(σ, SSChar[E1]) — a reversal whose σ would
+     * complete a sleeping read schedule is skipped: the child never runs),
+     * create σ's schedule expressions (MkSchedChar), mark the prefix (E1
+     * inherits; the σ block is in-schedule with e′ its head) and push it —
+     * unless the guide exceeds the switch bound (pruned).
      */
     private func pushChild(task: DporPopTask, ctx: DporPopHb, data: DporRunData, // cjlint-ignore !G.FUN.01 single cohesive algorithm block; splitting it would scatter the invariant across helpers without simplifying any step
         p: Int64, q: Int64, snaps: HashMap<Int64, ArrayList<DporSsExpr>>,
         dedup: Bool, histFps!: ?Array<UInt64> = None, // cjlint-ignore !G.FUN.01 config-carrier signature: the named parameters are the structured configuration/context of this framework step; bundling them into a struct would only move the count
         ssCtx!: ?DporSsCtx = None): Unit { // cjlint-ignore !G.FUN.01 config-carrier signature: the named parameters are the structured configuration/context of this framework step; bundling them into a struct would only move the count
-        // σ = the hb-predecessors of e′ within E2 (recorded order), then e′.
+        // σ = the hb-predecessors of e′ within E2, in order, then e′.
         let sig = ArrayList<Int64>()
         var x: Int64 = p + 1
         while (x < q) {
@@ -1122,10 +925,8 @@ internal class DporPopDriver {
                 case Some(base) => work = dporSsCloneState(base)
                 case None => ()
             }
-            // The window-constant characterization inputs threaded from
-            // recordWindow (Phase 2) — the caller computed them once
-            // for the whole window; both are Some here exactly when
-            // sleepChar is on.
+            // The window-constant inputs from recordWindow (Phase 2); both
+            // are Some here exactly when sleepChar is on.
             let hf = histFps.getOrThrow() // cjlint-ignore !G.ERR.03 invariant-guarded extraction: Some is guaranteed here by construction (see the preceding gate); None would be a framework bug where throwing is the intended behavior
         // cjlint-ignore -start !G.VAR.02 the variables below thread state across loop/algorithm iterations (accumulators or framework context); narrowing their scopes would change semantics
             let sctx = ssCtx.getOrThrow() // cjlint-ignore !G.ERR.03 invariant-guarded extraction: Some is guaranteed here by construction (see the preceding gate); None would be a framework bug where throwing is the intended behavior
@@ -1148,9 +949,7 @@ internal class DporPopDriver {
                 sleepSkipped += 1
                 return
             }
-            // MkSchedChar(σ, E1, e, E2): the schedule expressions for
-            // σ, riding with the child (injected when the child's
-            // replay passes its head event).
+            // MkSchedChar: σ's schedule expressions ride with the child.
             let eSeg = data.segments[p]
             let headSeg = data.segments[q]
             let eEv = DporSsEventView(pos: p, actor: eSeg.actor,
@@ -1163,11 +962,9 @@ internal class DporPopDriver {
                     headOrdinal: headSeg.ordinal, headHistFp: hf[q], exprs: newExprs))
             }
         }
-        // E1: the recorded picks up to the decision that started e
-        // (decision p — the one whose pick started segment p).
+        // E1: the recorded picks up to decision p (the one that started e).
         let entries = dporGuidePrefix(data, lc, p)
-        // The σ block: entry p + i starts schedule event i (consumed at
-        // the child's decision p + i, which closes the previous event).
+        // The σ block: entry p + i starts schedule event i.
         var i: Int64 = 0
         while (i < m) {
             let target = data.segments[sig[i]].actor
@@ -1189,15 +986,12 @@ internal class DporPopDriver {
             }
             i += 1
         }
-        // The switch bound: the guide's Grant count is the pinned
-        // prefix's voluntary-switch count.
+        // The guide's Grant count is the pinned prefix's switch count.
         if (exceedsSwitchBound(entries)) {
             pruned += 1
             return
         }
-        // Markings: E1 inherits the task's (positions past the task's
-        // own prefix are unmarked — they were fresh tail events); the σ
-        // block is in-schedule, e′ its head.
+        // E1 inherits the markings; σ is in-schedule with e′ as its head.
         let marks = Array<Bool>(lc, { _ => false })
         let heads = Array<Bool>(lc, { _ => false })
         var j: Int64 = 0
@@ -1215,60 +1009,43 @@ internal class DporPopDriver {
         }
         heads[lc - 1] = true
         let child = DporPopTask(guide: entries, marks: marks, heads: heads)
-        // The sleep-set characterizations: the path's expressions (all
-        // the task's entries — the ones whose anchored heads a later
-        // reversal dropped never inject) plus σ's own.
+        // The child carries the task's expressions plus σ's own.
         for (entry in task.schedExprs) {
             child.schedExprs.add(entry)
         }
         for (entry in newEntries) {
             child.schedExprs.add(entry)
         }
-        // S3: register the signature; a salvaged window's re-derivation
-        // of an already-pushed task is skipped (see pushedSigs).
         if (!pushTask(child, dedup)) {
             return
         }
     }
 
     /**
-     * The obstruction rescue branch: the throw at the starvation
-     * point marks the DEAD-END branch of the node; this pushes its
-     * sibling — the peer grant at the exact grid check, PLANNED like
-     * any child (guide-pinned, replayable, switch-bounded, deduped),
-     * never a fair-mode foreign event. One child per recorded
-     * obstruction × gated peer: the recorded picks up to (excluding)
-     * the obstruction decision, then Grant(peer) — the re-run
-     * transfers the token at that grid check instead of truncating the
-     * operation, modeling the wall-resolved completion (a peer on
-     * another core making the spinner's wait succeed) that the race
-     * machinery cannot derive on its own (the source-race position is
-     * pinned at the burn end by the interleaving-dependent spin). No
-     * sleep-set line-7 check: the rescue explores territory the
-     * characterization has not vetted, and skipping the check costs at
-     * most redundancy, never completeness.
+     * The obstruction rescue branch: the throw at the starvation point
+     * marks the DEAD-END branch of the node; this pushes its sibling —
+     * the peer grant at the exact grid check, PLANNED like any child
+     * (guide-pinned, switch-bounded, deduped), never a fair-mode foreign
+     * event. One child per recorded obstruction × gated peer: the
+     * recorded picks before the obstruction decision, then Grant(peer),
+     * modeling the wall-resolved completion (a peer making the spinner's
+     * wait succeed) that the race machinery cannot derive on its own. No
+     * line-7 check: it costs at most redundancy, never completeness.
      */
     private func pushRescue(task: DporPopTask, data: DporRunData,
         decisionIndex: Int64, peer: Int64, dedup: Bool): Unit {
         let lc = decisionIndex + 1
-        // E1: the recorded picks before the obstruction decision.
         let entries = dporGuidePrefix(data, lc, decisionIndex)
         entries[decisionIndex] = Grant(peer)
-        // The switch bound: like any child, the guide's Grant count is
-        // the pinned prefix's voluntary-switch count.
         if (exceedsSwitchBound(entries)) {
             pruned += 1
             return
         }
-        // Markings: the prefix inherits; the rescue position is marked
-        // (a backtrack point is installed there — races with p at it are
-        // skipped, the parsimony's condition (ii)). It is NOT a head:
-        // heads gate parsimonyOk's hbEdge(r, q) lookup, which requires
-        // the position to be a notable segment (the nidx invariant);
-        // the rescue position is a decision index whose segment in the
-        // child's own data may be note-less — marking it a head would
-        // index nidx[-1]. Conservative and safe: races with q at the
-        // rescue position are simply not collected.
+        // The prefix's markings are inherited. The rescue position is
+        // marked (a backtrack point: races with p there are skipped,
+        // condition (ii)) but NOT a head — heads feed parsimonyOk's
+        // hbEdge lookup, which needs a notable position (nidx), and the
+        // rescue segment may be note-less. Races with q there are lost.
         let marks = Array<Bool>(lc, { _ => false })
         let heads = Array<Bool>(lc, { _ => false })
         var j: Int64 = 0
@@ -1284,7 +1061,6 @@ internal class DporPopDriver {
         for (entry in task.schedExprs) {
             child.schedExprs.add(entry)
         }
-        // S3: the same duplicate suppression as any push.
         if (!pushTask(child, dedup)) {
             return
         }
@@ -1292,56 +1068,41 @@ internal class DporPopDriver {
     }
 
     /**
-     * The blocked continuation's sibling (Algorithm 1 line 13,
-     * post-hoc): the default continuation's segment at `blockPos`
-     * would complete a sleeping read schedule, so the node needs a
-     * DIFFERENT continuation — pin the recorded prefix up to the
-     * blocked decision (its position: segment j starts at decision j)
-     * and grant the next candidate actor (the enabled set at that
-     * decision, in slot order, skipping the tried-and-blocked ones).
-     * The sibling's pinned last segment (the candidate's) was never
-     * vetted: its checkFrom is the blocked position, so its own replay
-     * re-checks it. No candidate remains — the node is complete
-     * (POP's line-13 "∃e ..." fails: every continuation completes a
-     * sleeping schedule; the reversal children cover its classes).
-     *
-     * The exclusions anchor at the blocked decision: the sibling
-     * inherits the chain's list only when the block lands at the SAME
-     * decision the list was established at (the chain monotonically
-     * exhausting THAT decision's enabled set); a block at a different
-     * decision starts a fresh chain there, because an inherited actor
-     * was never tried-and-blocked at the new decision and skipping it
-     * would silently drop its continuation classes.
+     * The blocked continuation's sibling (Algorithm 1 line 13, post-hoc):
+     * the default continuation's segment at `blockPos` would complete a
+     * sleeping read schedule, so pin the recorded prefix up to the blocked
+     * decision (segment j starts at decision j) and grant the next
+     * candidate actor from the enabled set, in slot order, skipping the
+     * tried-and-blocked ones. The sibling's pinned candidate segment was
+     * never vetted: its checkFrom is the blocked position, so its own
+     * replay re-checks it. No candidate left — the node is complete
+     * (POP's line-13 "∃e ..." fails; the reversal children cover its
+     * classes). The exclusions anchor at the blocked decision: inherited
+     * only when the block lands at the SAME decision (see DporPopTask).
      */
     private func pushSibling(task: DporPopTask, data: DporRunData, blockPos: Int64, // cjlint-ignore !G.FUN.01 single cohesive algorithm block; splitting it would scatter the invariant across helpers without simplifying any step
         dedup: Bool): Unit {
         let d = blockPos // the blocked segment's start decision
         let dec = data.decisions[d]
-        // The blocked segment's start mechanism must be redirectable: a
-        // recorded grant (chosen ≥ 0 — a gated actor won the pick), a
-        // holder continue (Switch/FairYield with chosen < 0 — the holder
-        // kept running). A park/exit close with chosen < 0 is the
-        // quiescence strand: the virtual-timer wake — not a pin-able
-        // decision — produced the blocked segment, so no alternative
-        // continuation exists at this node (the paper's enabled set is
-        // empty here; skip, losing only optimality).
+        // The blocked segment's start must be redirectable: a recorded
+        // grant (chosen ≥ 0) or a holder continue (Switch/FairYield with
+        // chosen < 0). A park/exit close with chosen < 0 is the
+        // quiescence strand: the virtual-timer wake is not pinnable, so no
+        // alternative continuation exists (skip — only optimality is lost).
         if (dec.chosen < 0 && !(dec.kind == PctEventKind.Switch) &&
             !(dec.kind == PctEventKind.FairYield)) {
             return
         }
         let blockedActor = data.segments[blockPos].actor // cjlint-ignore !G.VAR.02 the variable threads state across loop/algorithm iterations (accumulator or framework context); narrowing its scope would change semantics
-        // The decision's own actor (from) is grantable only where the
-        // runtime can grant it: at its own op boundary (the Keep entry —
-        // a Switch close) or after a release (it stays Gated); not at a
-        // fair yield or a park/exit close (it is running/parked, not
-        // Gated — the runtime's isGated check would abandon the guide).
+        // The decision's own actor is grantable only where the runtime can
+        // grant it: at its own op boundary (Switch) or after a release;
+        // not at a fair yield or park/exit close (not Gated — the runtime's
+        // isGated check would abandon the guide).
         let meGrantable = dec.kind == PctEventKind.Switch || // cjlint-ignore !G.VAR.02 the variable threads state across loop/algorithm iterations (accumulator or framework context); narrowing its scope would change semantics
             dec.kind == PctEventKind.Unlock || dec.kind == PctEventKind.Release ||
             dec.kind == PctEventKind.Notify || dec.kind == PctEventKind.NotifyAll
         let enabled = dec.enabled
-        // The inherited exclusions apply only at the decision where they
-        // were established (the chain anchor): an actor blocked at an
-        // earlier chain decision was never tried at THIS one.
+        // Inherited exclusions apply only at their own chain decision.
         let inheritExclusions = task.excludedAt == d
         var cand: Int64 = -1
         var ei: Int64 = 0
@@ -1366,13 +1127,9 @@ internal class DporPopDriver {
         if (cand < 0) {
             return // every candidate completes a sleeping schedule
         }
-        // The guide: the recorded decisions 0..d-1 (the same E1
-        // synthesis) + the candidate grant at the blocked decision.
         let entries = dporGuidePrefix(data, d + 1, d)
-        // The candidate's start entry at the blocked decision: the same
-        // mechanism synthesis the σ-blocks use (dporSigmaEntry — a Keep
-        // at the holder's own op boundary, a Grant otherwise; the
-        // recorded wake strand at a quiescence close is excluded above).
+        // The candidate's start entry: the same synthesis the σ-blocks use
+        // (a quiescence close is excluded above).
         if (d == 0) {
             entries[0] = Grant(cand) // the initial release must grant
         } else {
@@ -1404,8 +1161,6 @@ internal class DporPopDriver {
             }
         }
         sib.excluded.add(blockedActor)
-        // S3: register the signature; a salvaged window's re-derivation
-        // of an already-pushed sibling is skipped (see pushedSigs).
         if (!pushTask(sib, dedup)) {
             return
         }

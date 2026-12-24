@@ -11,54 +11,36 @@ package stdx.unittest.concurrent
 import std.sync.Mutex
 
 /**
- * The engine-global serialization primitive: one lock for the whole PCT/DPOR
- * engine — the coordinator's protocol state, the actor table (whose arrays
- * grow under this lock), the scheduler (its RNG and event log are
- * single-threaded by construction BECAUSE everything runs under this lock),
- * the spawn registrar's state, and the schedule snapshot. ABI dispatches,
- * the runner's lifecycle entries and the registrar's predicate checks all
- * serialize here; a global lock is equivalent to a per-coordinator one
- * because only one window is ever active (pctInstallCurrentIteration
- * guards the install) and stragglers from a finished window absorb by
- * their tid.
+ * One lock for the whole PCT/DPOR engine (coordinator state, actor table,
+ * scheduler, spawn registrar, schedule snapshot): everything under it is
+ * single-threaded by construction. Global equals per-coordinator: only one
+ * window is ever active (pctInstallCurrentIteration) and a finished
+ * window's stragglers absorb by tid.
  *
- * Regions nest by pass-through, not by counting: [[pctOnLocked]] checks a
- * per-thread in-region marker FIRST and skips the acquisition entirely when
- * the calling thread is already inside a region, so a nested region never
- * adds a hold — the per-thread hold count is always 0 or 1, which is what
- * makes the marker a Bool instead of a depth counter. (std.sync.Mutex is
- * reentrant, but this design never exercises that: the marker is consulted
- * before `lock()`, never after.)
- *
- * Blocking waits run in drain sections ([[pctWithTemporarilyUnlocked]]):
- * the marker drops together with the lock and both are restored after the
- * wait — a parked thread must never leave a stale in-region marker, or a
- * concurrent entry would misclassify itself as nested and run unlocked.
- * The drain is owned by the waits themselves (PctGate.park wraps its
- * blocking wait; the drain monitor and the spawn-registrar notify use the
- * primitive directly), so "never park while holding" is structural rather
- * than a discipline spread across every region body.
+ * [[pctOnLocked]] regions nest by pass-through: a per-thread marker is
+ * consulted before `lock()`, so a thread holds the lock 0 or 1 times.
+ * Blocking waits run in [[pctWithTemporarilyUnlocked]] drain sections,
+ * owned by the waits themselves (PctGate.park, the drain monitor, the
+ * spawn-registrar notify), so no region body parks holding the lock.
  */
 
 /** The engine lock (see the file doc). Touched only by the two functions
  * below — never directly. */
 internal let pctEngineLock = Mutex()
 
-/** Per-thread in-region marker: true exactly while the owning thread is
- * inside a pctOnLocked region (and therefore holds pctEngineLock; the
- * drain sections drop the marker with the lock). */
+/** True exactly while the owning thread is inside a pctOnLocked region
+ * (and therefore holds pctEngineLock; a drain section drops the marker
+ * with the lock). */
 internal let pctEngineInRegion = ThreadLocal<Bool>()
 
 /**
- * Run `f` in one engine region (the engine lock held). A call from a thread
- * already inside a region is a pass-through: the outermost region owns the
- * single hold, so the nested body simply runs — no acquisition, no release,
- * nothing to balance on an exception path. The finally owns the release, so
- * no exception — a framework-internal failure, an engine abort, a user
- * closure's throw — can strand a later entry on a leaked lock (the lock-leak
- * class where an internal failure hung every later dispatch, the drain and
- * the schedule build). Reserved for the unittest infrastructure; not a
- * general-purpose API.
+ * Run `f` in one engine region (the engine lock held). A call from a
+ * thread already inside a region is a pass-through: the outermost region
+ * owns the single hold, so the marker is a Bool, not a depth counter, and
+ * an exception path has nothing to balance. The finally owns the release:
+ * no exception (a framework-internal failure, an engine abort, a user
+ * closure's throw) can leak the lock and strand every later entry.
+ * Reserved for the unittest infrastructure; not a general-purpose API.
  */
 internal func pctOnLocked<T>(f: () -> T): T {
     if (pctEngineInRegion.get() ?? false) {
@@ -75,17 +57,15 @@ internal func pctOnLocked<T>(f: () -> T): T {
 }
 
 /**
- * Run `f` with the engine lock fully released — a blocking wait (a gate
+ * Run `f` with the engine lock fully released: a blocking wait (a gate
  * park's monitor wait, the drain monitor) or a cross-monitor notify that
  * must not happen under the engine lock. The caller must be inside a
- * region; the structural guard below enforces that before any unlock
- * (releasing a lock this thread does not hold is undefined behavior on
- * the platform mutex, not a loud failure — a doc convention alone
- * cannot prevent a future out-of-region call site). The marker is
- * dropped with the lock and restored with it, so the section is
- * invisible to the enclosing region's bookkeeping and an exception out
- * of `f` still leaves the thread in-region with the hold restored.
- * Reserved for the unittest infrastructure; not a general-purpose API.
+ * region; the guard enforces it before any unlock (releasing a lock this
+ * thread does not hold is undefined behavior, not a loud failure). The
+ * marker drops with the lock and both are restored, also when `f` throws;
+ * a parked thread must never keep a stale marker, or an entry would take
+ * itself for nested and run unlocked. Reserved for the unittest
+ * infrastructure; not a general-purpose API.
  */
 internal func pctWithTemporarilyUnlocked(f: () -> Unit): Unit {
     if (!(pctEngineInRegion.get() ?? false)) {

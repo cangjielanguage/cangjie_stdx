@@ -12,19 +12,10 @@ import std.time.DateTime
 import std.collection.ArrayList
 
 /**
- * A built, immutable concurrent scenario ready to be executed.
+ * A built, immutable concurrent scenario ready to be executed, produced
+ * by `ScenarioBuilder.build()`. Call `run()` to execute it.
  *
- * A `ConcurrentScenario<S>` is produced by `ScenarioBuilder.build()`. It bundles
- * together everything the runner needs to execute the scenario `iterations`
- * times under the chosen `consistencyModel`: the per-iteration `stateFactory`,
- * the list of `actors` (each a sequence of operation lambdas), the optional
- * `resetBlock` / `afterBlock` / `verifyBlock`, and the consistency validator
- * (auto-built or explicit).
- *
- * Call `run()` to execute the scenario and obtain a `ScenarioResult`.
- *
- * @param S per-iteration state type; `Unit` for capture-based scenarios built
- *          via the `scenario(...)` entry points
+ * @param S per-iteration state type; `Unit` for capture-based scenarios
  */
 public class ConcurrentScenario<S> {
     protected ConcurrentScenario(
@@ -37,60 +28,37 @@ public class ConcurrentScenario<S> {
         protected let afterBlock!: ?(S) -> Unit,
         protected let verifyBlock!: ?(S) -> Bool,
         protected let consistencyValidator!: ?ConsistencyValidator = None, // cjlint-ignore !G.FUN.01 config-carrier primary constructor: these named parameters are the ScenarioBuilder's scenario-configuration knobs (each defaulted); reducing or splitting them would fragment the DSL API that the 45-test suite exercises
-        protected let consistencyModel!: ConsistencyModel = SequentialConsistency, // cjlint-ignore !G.FUN.01 config-carrier primary constructor: these named parameters are the ScenarioBuilder's scenario-configuration knobs (each defaulted); reducing or splitting them would fragment the DSL API that the 45-test suite exercises
-        protected let parallelIterations!: Bool = false, // cjlint-ignore !G.FUN.01 config-carrier primary constructor: these named parameters are the ScenarioBuilder's scenario-configuration knobs (each defaulted); reducing or splitting them would fragment the DSL API that the 45-test suite exercises
-        protected let testMode!: TestMode = Stress, // cjlint-ignore !G.FUN.01 config-carrier primary constructor: these named parameters are the ScenarioBuilder's scenario-configuration knobs (each defaulted); reducing or splitting them would fragment the DSL API that the 45-test suite exercises
-        protected let pcpBudget!: Int64 = 2, // cjlint-ignore !G.FUN.01 config-carrier primary constructor: these named parameters are the ScenarioBuilder's scenario-configuration knobs (each defaulted); reducing or splitting them would fragment the DSL API that the 45-test suite exercises
-        protected let pcpFireProb!: Float64 = 0.05, // cjlint-ignore !G.FUN.01 config-carrier primary constructor: these named parameters are the ScenarioBuilder's scenario-configuration knobs (each defaulted); reducing or splitting them would fragment the DSL API that the 45-test suite exercises
-        protected let starvationThreshold!: UInt64 = 10_000u64, // cjlint-ignore !G.FUN.01 config-carrier primary constructor: these named parameters are the ScenarioBuilder's scenario-configuration knobs (each defaulted); reducing or splitting them would fragment the DSL API that the 45-test suite exercises
-        // Per-schedule voluntary-switch bound (PCT preemptions / DPOR
-        // guided switches); -1 = unbounded. See ScenarioBuilder.switchBound.
-        protected let switchBound!: Int64 = -1, // cjlint-ignore !G.FUN.01 config-carrier primary constructor: these named parameters are the ScenarioBuilder's scenario-configuration knobs (each defaulted); reducing or splitting them would fragment the DSL API that the 45-test suite exercises
-        // DPOR sleep-set characterization mode: on (default) or off
-        // (no sleep-set pruning). See ScenarioBuilder.sleepCharMode.
-        protected let sleepCharMode!: DporSleepCharMode = Char, // cjlint-ignore !G.FUN.01 config-carrier primary constructor: these named parameters are the ScenarioBuilder's scenario-configuration knobs (each defaulted); reducing or splitting them would fragment the DSL API that the 45-test suite exercises
-        // DPOR starvation-recovery policy: ThrowObstruction (the default —
-        // the obstructed operation ends as a per-op bounded wait; PCT
-        // always fair-yields regardless of this field). See
-        // ScenarioBuilder.obstructionPolicy.
-        protected let obstructionPolicy!: ObstructionPolicy = ThrowObstruction, // cjlint-ignore !G.FUN.01 config-carrier primary constructor: these named parameters are the ScenarioBuilder's scenario-configuration knobs (each defaulted); reducing or splitting them would fragment the DSL API that the 45-test suite exercises
-        protected let replaySchedule!: ?PCTSchedule = None, // cjlint-ignore !G.FUN.01 config-carrier primary constructor: these named parameters are the ScenarioBuilder's scenario-configuration knobs (each defaulted); reducing or splitting them would fragment the DSL API that the 45-test suite exercises
-        // Fixed PCT seed: overrides the runner's per-iteration draw so a
-        // single iteration is reproducible by seed alone (the seed printed
-        // on failure and recorded in `PCTSchedule.seed`). Forces a
-        // one-iteration scenario (see `ScenarioBuilder.pctSeed`).
-        protected let pctSeed!: ?UInt64 = None // cjlint-ignore !G.FUN.01 config-carrier primary constructor: these named parameters are the ScenarioBuilder's scenario-configuration knobs (each defaulted); reducing or splitting them would fragment the DSL API that the 45-test suite exercises
+        protected let consistencyModel!: ConsistencyModel = SequentialConsistency, // cjlint-ignore !G.FUN.01
+        protected let parallelIterations!: Bool = false, // cjlint-ignore !G.FUN.01
+        protected let testMode!: TestMode = Stress, // cjlint-ignore !G.FUN.01
+        protected let pcpBudget!: Int64 = 2, // cjlint-ignore !G.FUN.01
+        protected let pcpFireProb!: Float64 = 0.05, // cjlint-ignore !G.FUN.01
+        protected let starvationThreshold!: UInt64 = 10_000u64, // cjlint-ignore !G.FUN.01
+        // -1 = unbounded; see ScenarioBuilder.switchBound.
+        protected let switchBound!: Int64 = -1, // cjlint-ignore !G.FUN.01
+        protected let sleepCharMode!: DporSleepCharMode = Char, // cjlint-ignore !G.FUN.01
+        protected let obstructionPolicy!: ObstructionPolicy = ThrowObstruction, // cjlint-ignore !G.FUN.01
+        protected let replaySchedule!: ?PCTSchedule = None, // cjlint-ignore !G.FUN.01
+        protected let pctSeed!: ?UInt64 = None // cjlint-ignore !G.FUN.01
     ) {}
 
     /**
-     * Execute the scenario for the configured number of iterations and return
-     * the aggregated result.
+     * Execute the scenario for the configured number of iterations and
+     * return the aggregated result.
      *
-     * Iteration 0 always runs first sequentially (to calibrate the Gaussian
-     * backoff sigma from the observed actor duration). Subsequent iterations
-     * run either sequentially or in parallel depending on the scenario's
-     * `parallelIterations` flag. As soon as an iteration fails (either its
-     * `verify` block returns `false` or consistency validation finds the
-     * history inconsistent), no further iterations are dispatched and any
-     * in-flight results are discarded (early-exit), so a single failing
-     * iteration does not force the user to wait through thousands of
-     * remaining iterations.
+     * Early exit: when an iteration
+     * fails (`verify` returns `false`, an actor throws, or the history is
+     * found inconsistent), no further iterations are dispatched and
+     * in-flight results are discarded.
      *
-     * The returned `ScenarioResult` carries the per-iteration consistency
-     * verdicts, the total wall-clock duration, and a `passed` flag that is
-     * `true` iff every executed iteration succeeded.
-     *
-     * @return aggregated result of all executed iterations
+     * @return the executed iterations with the total duration and `passed`
      */
     public func run(): ScenarioResult {
         let executor = ScenarioRunner<S>(this)
         let iterationResults = ArrayList<ScenarioIterationResult>()
         let startTime = DateTime.now()
 
-        // The callback returns false on the first failing iteration, triggering
-        // early-exit: no further iterations are dispatched and in-flight results
-        // are discarded. This prevents waiting through thousands of iterations
-        // after a consistency violation has already been found.
+        // A false return is the early-exit signal described above.
         let callback = { iterResult: ScenarioIterationResult, _: Int64 =>
             iterationResults.add(iterResult)
             iterResult.allSucceeded
@@ -110,18 +78,13 @@ public class ConcurrentScenario<S> {
 }
 
 /**
- * Entry point of the fluent scenario DSL for stateless, capture-based scenarios.
+ * Entry point of the fluent scenario DSL for stateless, capture-based
+ * scenarios: returns a `ScenarioBuilder<Unit>` whose operations ignore the
+ * `Unit` state placeholder (a default state factory is pre-registered).
+ * Call `.withState<S>(factory)` on it for the typed per-iteration-state API.
  *
- * Returns a `ScenarioBuilder<Unit>` whose operations receive `()` (`Unit`) as
- * the state placeholder and ignore it. A default `{ => () }` state factory is
- * pre-registered (without setting the "explicit" flag), so the runner always
- * has a state to pass to operations; simple users can still call
- * `.reset { => var = ... }` to reassign shared mutable state per iteration.
- *
- * To use the typed per-iteration-state API, call `.withState<S>(factory)` on
- * the returned builder — see `ScenarioBuilder.withState`.
- *
- * @param name human-readable scenario name, surfaced in reports and mismatch tables
+ * @param name human-readable scenario name, surfaced in reports and
+ *        mismatch tables
  * @return a fresh `ScenarioBuilder<Unit>` for fluent chaining
  */
 public func scenario(name: String): ScenarioBuilder<Unit> {
@@ -129,12 +92,7 @@ public func scenario(name: String): ScenarioBuilder<Unit> {
 }
 
 /**
- * Entry point of the fluent scenario DSL for stateless, capture-based scenarios,
- * with an auto-generated scenario name.
- *
- * Equivalent to `scenario(name: String)` but uses the default builder name
- * (`"unnamed_scenario"`) — useful for quick ad-hoc scenarios where the name is
- * not relevant.
+ * `scenario(name)` with the default name `"unnamed_scenario"`.
  *
  * @return a fresh `ScenarioBuilder<Unit>` for fluent chaining
  */

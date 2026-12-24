@@ -12,33 +12,25 @@ import std.collection.ArrayList
 import std.collection.HashMap
 
 /**
- * The per-exploration mtrace collector: the bridge between the per-thread
- * event buffers and the DPOR segments.
+ * The per-exploration mtrace collector: bridges the per-thread event
+ * buffers and the DPOR segments. One collector serves every window, and
+ * the GC-move translation map MUST persist across windows: objects
+ * surviving between schedules keep moving, and the canonical (never-moved)
+ * address is the join key the race reporter correlates accesses by.
  *
- * One collector serves every window of one DPOR exploration: the
- * GC-move translation map MUST persist across windows — objects that
- * survive between schedules (the scenario's state, the sync primitives)
- * keep moving, and the canonical (never-moved) address is the join key
- * the race reporter correlates segment accesses by.
- *
- * `collectSegment` runs at every decision point, on the deciding actor's
- * thread, under the engine lock and inside a suppressed region: the
- * global GC stream is folded into the translation map first (a move chain
- * a -> b -> c collapses to the single entry c -> a at write time, so the
- * lookup is one hop per chain), then the thread's own events drain and
- * every access address is canonicalized through the map. The returned
- * array is the closing segment's memory traffic — exactly the accesses
- * of the user code that ran inside the segment (the suppression brackets
- * keep the framework's own traffic out of the buffers). Without an
- * mtrace runtime everything here is a no-op and segments carry no
- * accesses; the race reporter (dpor_race_pair.cj) then simply has nothing to
- * analyze.
+ * `collectSegment` runs at each decision point, on the deciding actor's
+ * thread, under the engine lock and inside a suppressed region (the
+ * suppression brackets keep the framework's own traffic out of the
+ * buffers), so it returns exactly the closing segment's user-code
+ * traffic. GC moves fold into the map first (a chain a -> b -> c becomes
+ * the single entry c -> a, one hop per lookup); the thread's own events
+ * then drain with canonicalized access addresses. Without an mtrace
+ * runtime all of this is a no-op and segments carry no accesses.
  */
 internal class DporTraceCollector {
-    // moved-to -> canonical (pre-move) address; grows monotonically over
-    // the whole exploration (moves are never un-done; a stale entry for a
-    // recycled address is impossible while the allocation lives, and dead
-    // addresses never collide with fresh ones under the moving GC).
+    // moved-to -> canonical (pre-move) address. Grows monotonically over
+    // the whole exploration: moves are never un-done, and a dead address
+    // never collides with a fresh one under the moving GC.
     private let moveMap = HashMap<UInt64, UInt64>()
 
     /** The canonical address of `addr` (one hop per collapsed chain). */
@@ -51,9 +43,8 @@ internal class DporTraceCollector {
     }
 
     /**
-     * Drain the GC stream and this thread's events; canonicalize access
-     * addresses. Returns the closing segment's events (empty without an
-     * mtrace runtime).
+     * Returns the closing segment's events with canonicalized access
+     * addresses (empty without an mtrace runtime).
      */
     internal func collectSegment(): Array<MtraceEvent> {
         if (!isInitialized()) {
@@ -71,8 +62,7 @@ internal class DporTraceCollector {
                 }
             }
         }
-        // Own events: canonicalize access addresses (ALLOC/SPAWN/markers
-        // carry identities, not heap addresses — no translation).
+        // ALLOC/SPAWN/markers carry identities, not heap addresses.
         let evs = drainOwn()
         if (evs.size == 0) {
             return []

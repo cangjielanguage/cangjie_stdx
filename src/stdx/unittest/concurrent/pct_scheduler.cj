@@ -11,26 +11,24 @@ package stdx.unittest.concurrent
 import std.random.Random
 
 /**
- * The outcome of a transfer decision (the scheduler's request API, see
- * PctBaseScheduler's transfer-decision section). The event recording — and
- * the replay-vs-record branching behind it — is the scheduler's business;
- * the coordinator only executes the token protocol on the result.
+ * Outcome of a transfer decision (the request API in PctBaseScheduler):
+ * the scheduler records the event and branches replay vs record; the
+ * coordinator only executes the token protocol on the result.
  */
 internal enum PctTransfer {
-    /** The token moves to the actor; the decision event is logged. */
+    /** The token moves to the actor; the event is logged. */
     | Grant(Int64)
-    /** The token strands; the `Deadlock` marker is logged iff the flag
+    /** The token strands; a `Deadlock` event is logged iff the flag is set
      * (blocked/waiting actors remained). */
     | Strand(Bool)
-    /** Nothing happened and nothing was logged; the caller keeps running. */
+    /** Nothing happened or was logged; the caller keeps running. */
     | Silent
 }
 
 /**
  * A spawn registration decision (phase 1 of childEnter's two-phase
- * handshake): the slot the child binds, and — in a faithful replay — the
- * priority rank recorded in its Spawn event (`-1` = draw fresh at apply
- * time).
+ * handshake): the child's slot, and its priority rank (`-1`: draw fresh
+ * at apply time; a faithful replay uses the rank from the Spawn event).
  */
 internal struct PctSpawnDecision {
     internal PctSpawnDecision(
@@ -40,27 +38,20 @@ internal struct PctSpawnDecision {
 }
 
 /**
- * The PCT scheduling policy (pct_coordinator.cj owns and drives it): the
- * seeded decision stream, the priority-change-point machinery, and the
- * seeded spawn-rank draw. Everything else — the schedule log and its
- * replay machinery, the transfer templates, the starvation/fair-mode
- * recovery, the grant picks — is inherited from PctBaseScheduler, whose
- * default hook bodies ARE the PCT picks.
+ * The PCT scheduling policy, driven by pct_coordinator.cj: the seeded
+ * decision stream, priority-change-point machinery and spawn-rank draw;
+ * the rest is inherited from PctBaseScheduler, whose default hook bodies
+ * are the PCT picks.
  *
- * The RNG (MT19937-64) is not thread-safe, but draws happen only under
- * the engine lock, so it is single-threaded by construction. Same
- * seed -> same schedule for deterministic programs, so schedule
- * reproducibility is coupled to std.random's algorithm.
+ * Same seed gives the same schedule for a deterministic program, so
+ * reproducibility is coupled to std.random's algorithm (MT19937-64).
  *
- * LOCK CONTRACT: this class is NOT thread-safe on its own. Every method
- * is called by the coordinator under its lock.
+ * LOCK CONTRACT: not thread-safe; every method runs under the engine
+ * lock, which is what keeps the non-thread-safe RNG single-threaded.
  */
 internal class PctScheduler <: PctBaseScheduler {
-    // Decision stream for record-mode schedules (priority permutation,
-    // PCP draws). Replay mode never draws (onDecisionPoint consumes
-    // recorded Pcp events through the schedule log).
+    // Record-mode decision stream; replay mode never draws.
     private let rng: Random
-    // PCP.
     private var pcpsRemaining: Int64
     private let pcpFireProb: Float64
 
@@ -72,24 +63,16 @@ internal class PctScheduler <: PctBaseScheduler {
         this.pcpFireProb = pcpFireProb
     }
 
-    // ------------------------------------------------------------------
-    // Priority-change points (the onDecisionPoint hook).
-    // ------------------------------------------------------------------
-
     /**
-     * Priority-change point, at every decision point (both modes). In
-     * replay mode the recorded PCP events are consumed (no RNG draws, so
-     * the replay stream cannot desync) and re-logged verbatim; in record
-     * mode the RNG decides.
+     * Priority-change point, at every decision point in both modes: replay
+     * mode consumes and re-logs the recorded PCP events (no RNG draws, so
+     * the replay cannot desync); record mode lets the RNG decide.
      */
     protected override func onDecisionPoint(holderId: Int64): Unit {
         if (log.isReplayMode()) {
             if (log.isDiverged()) {
                 return
             }
-            // Consume the run of recorded PCP events at the cursor,
-            // promoting each victim; the log re-records them verbatim so a
-            // faithful replay's own schedule equals the loaded one.
             log.consumePcps({ victim => promote(victim) })
             return
         }
@@ -100,20 +83,17 @@ internal class PctScheduler <: PctBaseScheduler {
             return
         }
         pcpsRemaining--
-        // Every actor is dynamic, so the victim range is the full live
-        // slot range (the draw is a deterministic function of the
-        // schedule — the slot count grows deterministically with the
-        // Spawn order).
+        // Victim range: the full live slot range. It grows deterministically
+        // with the Spawn order, so the draw is a function of the schedule.
         let victim = Int64(rng.nextUInt64(UInt64(table.slotCount())))
         promote(victim)
         log.logEvent(Pcp, holderId, victim, table.pollCountOf(holderId))
     }
 
     /**
-     * The newcomer's registration draw: r in [1, max+1] (the base's
-     * applySpawnRank inserts it dense). Deterministic from the seeded
-     * stream; the rank is recorded in the Spawn event and replay applies
-     * it through insertPriorityAt (no replay-side draw).
+     * The newcomer's registration draw: r in [1, max+1], inserted densely
+     * by the base's applySpawnRank. Recorded in the Spawn event, so replay
+     * applies it through insertPriorityAt without drawing.
      */
     protected override func drawSpawnRank(slot: Int64): Int64 {
         let maxPrio = table.maxPriorityOtherThan(slot)

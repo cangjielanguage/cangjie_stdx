@@ -12,50 +12,23 @@ import std.collection.ArrayList
 import std.collection.HashMap
 
 /**
- * The POP sleep-set characterization (the POP paper — CAV 2024 —
- * Section 4.3, Algorithm 2): a polynomial-space characterization of
- * the READ SCHEDULES that would revisit an already-explored
- * Mazurkiewicz class (the compatible read schedules from one write:
- * exploring "σ then σ′" and "σ′ then σ" visits one class twice).
- * Without it, POP is optimal except for these duplicate classes.
+ * The POP sleep-set characterization (POP paper, CAV 2024, Section 4.3,
+ * Algorithm 2): a polynomial-space characterization of the READ SCHEDULES
+ * that would revisit an already-explored Mazurkiewicz class; without it,
+ * POP is optimal except for these duplicate classes. A schedule
+ * expression is P ⊳ x (contained and conflicting read-x-schedules,
+ * Proposition 1 cases (A) and (B)) or P[φ] ⊳ x (inherited, case (C)).
  *
- * A schedule expression is (i) P ⊳ x — characterizing the contained
- * and conflicting read-x-schedules (Proposition 1 cases (A) and (B))
- * — or (ii) P[φ] ⊳ x — characterizing the inherited ones (case (C)),
- * where P is a P-sequence: the creating window's E2 events with the
- * embedded σ-blocks' events removed but their HEADS kept as markers,
- * and φ is the characterization created for an embedded read-schedule.
- * A sleep set expression augments the schedule expression with: a
- * conflict set C per P event (the encountered events that conflict
- * with it, or happen-after a conflicting event), a set D of
- * encountered inner-schedule heads per bracket, and a set R of
- * previously-encountered read-x-events per ⊳x.
- *
- * ENGINE ADAPTATION (all driver-side — the scheduler and the
- * coordinator are untouched): the characterization is a pure function
- * of the PATH (the recorded execution prefix) and the expressions
- * created along it, so each window REPLAYS its own recording from the
- * root's empty state, injecting (clones of) the task-carried
- * expressions when the replay passes their head events (matched by the
- * (actor, ordinal) segment identity plus the structural-prefix
- * fingerprint — stable across windows while the actor's preceding
- * sync-op structure agrees). Events reference their keys through
- * weak snapshots (the offset layer, dporWeakMatchesStrong); the
- * happens-before checks resolve references against the current
- * window's position map and hb relation. A block at a fresh position
- * cuts the window's race processing (the tail explored a duplicate
- * class) and pushes one sibling task with the next candidate
- * continuation at the blocked decision.
+ * ENGINE ADAPTATION (driver-side only): the characterization is a pure
+ * function of the PATH, so each window REPLAYS its recording from the
+ * root's empty state, injecting clones of the task-carried expressions
+ * when the replay passes their head events. A block at a fresh position
+ * cuts the window's race processing and pushes one sibling task.
  */
 
 /** One event reference inside a sleep-set expression: the (actor,
- * ordinal) segment identity plus the event's sync-key notes in weak
- * snapshot form (the cross-window key identity), the actor's
- * structural-prefix fingerprint at the event (see [[dporSsHistFp]]),
- * and... the fingerprint alone distinguishes the ordinal shifts that
- * data-dependent control flow (a retrying RMW) creates: the (actor,
- * ordinal) identity is only stable across windows while the actor's
- * preceding sync-op structure agrees. */
+ * ordinal) segment identity, the weak-snapshot key notes (the cross-window
+ * key identity) and the structural-prefix fingerprint (dporSsHistFps). */
 internal struct DporSsRef {
     internal DporSsRef(
         internal let actor!: Int64,
@@ -65,33 +38,25 @@ internal struct DporSsRef {
     ) {}
 }
 
-// Fingerprint mixing constants of dporSsHistFps. Arbitrary odd
-// multipliers; the only requirements are that they differ and that the
-// mixing wraps (the function is @OverflowWrapping).
+// Fingerprint mixing constants of dporSsHistFps: arbitrary odd multipliers
+// that only need to differ; the mixing wraps (@OverflowWrapping).
 internal const SSCHAR_FP_BASE: UInt64 = 1315423911u64 // cjlint-ignore !G.VAR.02 the variable threads state across loop/algorithm iterations (accumulator or framework context); narrowing its scope would change semantics
 internal const SSCHAR_FP_STEP: UInt64 = 1000003u64 // cjlint-ignore !G.VAR.02 module-level named constant: documented once and shared by the fingerprint mixing below; inlining it into a function scope would hide the tunable
-// Stride between sync-note kind codes in the mixed value (1–2 and 4–5
-// stay apart).
+// Stride between sync-note kind codes (keeps 1–2 and 4–5 apart).
 internal const SSCHAR_KIND_STRIDE: UInt64 = 65537u64 // cjlint-ignore !G.VAR.02 module-level named constant: documented once and shared by the fingerprint mixing below; inlining it into a function scope would hide the tunable
-// The synthetic key fingerprint standing in for a keyless note: 2^62 —
-// out of the range of any real in-object offset, so a keyless note can
-// never collide with a keyed one.
+// The key fingerprint of a keyless note: 2^62, beyond any real in-object
+// offset, so a keyless note never collides with a keyed one.
 internal const SSCHAR_NO_OFFSET_SENTINEL: UInt64 = 4611686018427387904u64 // cjlint-ignore !G.VAR.02 the variable threads state across loop/algorithm iterations (accumulator or framework context); narrowing its scope would change semantics
 
 /**
- * The per-position structural-prefix fingerprints of one recording:
- * for each position i, a hash of ACTOR(i)'s preceding segments — each
- * segment contributing its note signature (the sync-op kinds and
- * logical keys in order; note-less segments contribute a separator, so
- * the segment COUNT enters the hash). The (actor, ordinal) segment
- * identity is NOT stable across windows under data-dependent control
- * flow: a retrying RMW (a failed compare-and-swap) adds segments, so
- * one window's (A, 2) is the actor's `get` while another's is the
- * retry load. The prefix fingerprint distinguishes them: the same
- * program point with the same preceding sync-op structure hashes
- * equal, a shifted structure (almost surely) does not. A
- * fingerprint mismatch in a contained-schedule identity check only
- * under-blocks — sound.
+ * The per-position structural-prefix fingerprints: for each position i,
+ * a hash of ACTOR(i)'s preceding segments' note signatures (kinds and
+ * keys in order; a note-less segment adds a separator, so the COUNT
+ * enters the hash). (actor, ordinal) alone is NOT stable across windows
+ * under data-dependent control flow (a retrying RMW adds segments); the
+ * same program point with the same preceding structure hashes equal, a
+ * shifted one (almost surely) does not. A mismatch in an identity check
+ * only under-blocks — sound.
  */
 @OverflowWrapping
 internal func dporSsHistFps(data: DporRunData): Array<UInt64> {
@@ -148,10 +113,9 @@ internal func dporSsNotesMatch(a: Array<DporWeakKeyNote>, b: Array<DporKeyNote>)
     return true
 }
 
-/** The result of one sleep-set-expression update: `Indep` (the event
- * touched nothing in the expression's P), `Updated` (it updated the
- * expression), or `Sleep` (the event would complete a sleeping read
- * schedule). */
+/** The result of one expression update: `Indep` (the event touched
+ * nothing in P), `Updated`, or `Sleep` (the event would complete a
+ * sleeping read schedule). */
 internal enum DporSsRes <: Equatable<DporSsRes> {
     | Indep
     | Updated
@@ -168,9 +132,8 @@ internal enum DporSsRes <: Equatable<DporSsRes> {
 
 }
 
-/** One P-sequence entry: an event of the creating window's E2 (with
- * its accumulating conflict set C), or a schedule-head marker {e} of
- * an embedded σ-block (a bracket in the sequence w0{e1}w1{e2}...). */
+/** One P-sequence entry: an E2 event with its accumulating conflict set
+ * C, or a schedule-head marker {e} of an embedded σ-block. */
 internal class DporSsPEntry {
     internal let isHead: Bool
     internal let ref: DporSsRef
@@ -190,25 +153,19 @@ internal class DporSsPEntry {
     }
 }
 
-/** One sleep-set expression ψ: P ⊳ x^R (`inner == None` — the
- * contained/conflicting read-x-schedules) or P[ψ′]^D ⊳ x^R (the
- * inherited ones, characterized by the inner expression ψ′). Mutated
- * in place by the updates; cloned whenever a pristine copy must be
- * preserved (the task-carried expressions, the replay snapshots). */
+/** One sleep-set expression ψ: P ⊳ x^R (`inner == None`, the
+ * contained/conflicting read-x-schedules) or P[ψ′]^D ⊳ x^R (the inherited
+ * ones). Updated in place; cloned wherever a pristine copy must be kept. */
 internal class DporSsExpr {
-    /** P: the E2 events (with conflict sets) and the embedded
-     * schedule-head markers, in order. */
+    /** P: the E2 events (with conflict sets) and the head markers. */
     internal let pSeq: ArrayList<DporSsPEntry> = ArrayList<DporSsPEntry>()
-    /** x: the variable — the key the characterized schedules' heads
-     * read (a weak snapshot). */
+    /** x: the variable the characterized schedules' heads read. */
     internal let varKey: DporWeakKeyNote
     /** R: the previously encountered read-x events. */
     internal let reads: ArrayList<DporSsRef> = ArrayList<DporSsRef>()
-    /** D: the encountered heads of the inner-characterized schedules
-     * (the inner expression's read-y event heads). */
+    /** D: the encountered heads of the inner-characterized schedules. */
     internal let dset: ArrayList<DporSsRef> = ArrayList<DporSsRef>()
-    /** ψ′: the inner expression (a clone of an embedded block's
-     * characterization), or None for the simple form. */
+    /** ψ′: the inner expression (a clone), or None for the simple form. */
     internal var inner: ?DporSsExpr = None
 
     internal init(varKey!: DporWeakKeyNote) {
@@ -233,9 +190,8 @@ internal class DporSsExpr {
         return c
     }
 
-    /** Does the expression contain ⊳y (at any nesting depth) for a
-     * key y the event writes? (The UpdSeq discard rule: after a write
-     * on y, a read-y-schedule can no longer be completed.) */
+    /** Does the expression contain ⊳y (at any depth) for a key y the event
+     * writes? (Discard rule: a read-y-schedule can no longer complete.) */
     internal func discardedBy(e: DporSsEventView): Bool {
         if (e.writesKey(varKey)) {
             return true
@@ -247,15 +203,11 @@ internal class DporSsExpr {
     }
 }
 
-/** One created-expression set, anchored at the head event of the
- * σ-block it was created for (matched by the (actor, ordinal,
- * histFp) segment identity when a window's replay passes that event —
- * the injection point of the clones; the fingerprint conjunct rejects
- * a same-(actor, ordinal) event whose preceding sync-op structure
- * differs — a shifted trajectory's different logical event). The
- * anchored head is always a pinned prefix event of the carrying task,
- * so every descendant window that executes it in the same form injects
- * at the same point of the state evolution. */
+/** One created-expression set, anchored at the head event of the σ-block
+ * it was created for: a replay injects clones when it passes that event,
+ * matched by the full (actor, ordinal, histFp) identity. The head is a
+ * pinned prefix event of the carrying task, so every descendant window
+ * that executes it injects at the same point of the state evolution. */
 internal struct DporSsEntry {
     internal DporSsEntry(
         internal let headActor!: Int64,
@@ -265,10 +217,9 @@ internal struct DporSsEntry {
     ) {}
 }
 
-/** One recorded event viewed by the sleep-set updates: its window
- * position, its (actor, ordinal) identity plus structural-prefix
- * fingerprint, and its strong key notes (the refs stored into C/R/D
- * sets are weakened snapshots). */
+/** One recorded event as the sleep-set updates see it: window position,
+ * (actor, ordinal) identity plus fingerprint, and strong key notes (the
+ * refs stored into C/R/D are weakened snapshots). */
 internal struct DporSsEventView {
     internal DporSsEventView(
         internal let pos!: Int64,
@@ -295,12 +246,9 @@ internal struct DporSsEventView {
         return false
     }
 
-    /** Does the event PURELY read the key — read it with an AtomicRead
-     * note and NOT touch it with a write-class note (the paper's event
-     * model has one access per event: e.T = R means a pure read; a
-     * read-modify-write segment — a CAS loop's {load, compareAndSwap}
-     * — is T = W on that key and can never head a read-x-schedule or
-     * enter an R set). */
+    /** Does the event PURELY read the key — an AtomicRead note matching it
+     * and no write-class note on it (a read-modify-write segment is T = W:
+     * it can neither head a read-x-schedule nor enter an R set)? */
     internal func pureReadsKey(key: DporWeakKeyNote): Bool {
         if (!readsKey(key)) {
             return false
@@ -308,8 +256,7 @@ internal struct DporSsEventView {
         return !writesKey(key)
     }
 
-    /** Does the event WRITE the key (a write-class note matching it
-     * — the discard rule's trigger)? */
+    /** Does the event WRITE the key (a write-class note matching it)? */
     internal func writesKey(key: DporWeakKeyNote): Bool {
         for (n in keyNotes) {
             if (!dporNoteIsRead(n.kind) &&
@@ -320,16 +267,15 @@ internal struct DporSsEventView {
         return false
     }
 
-    /** Does the event STAND IN CONFLICT with the reference — the ↔
-     * relation (Algorithm 2 line 34): DIFFERENT actors accessing the
-     * same key with at least one write-class touch. */
+    /** Does the event CONFLICT with the reference — the ↔ relation
+     * (Algorithm 2 line 34): different actors, same key, at least one
+     * write-class touch? */
     internal func conflictsWith(ref: DporSsRef): Bool {
         return actor != ref.actor && dporNotesDependentW(ref.keyNotes, keyNotes)
     }
 
-    /** Is the event DEPENDENT on the reference — the ▷◁ relation: the
-     * same actor (program order) or a shared key with at least one
-     * write-class touch. */
+    /** Is the event DEPENDENT on the reference — the ▷◁ relation: same
+     * actor (program order) or a shared key with a write-class touch. */
     internal func dependsOn(ref: DporSsRef): Bool {
         if (actor == ref.actor) {
             return true
@@ -338,16 +284,10 @@ internal struct DporSsEventView {
     }
 }
 
-/** The per-window context for the sleep-set updates: the
- * happens-before relation (DporPopHb) and the (actor, ordinal) to
- * (position, structural-prefix fingerprint) map for resolving event
- * references against the current recording. A reference resolves only
- * when the position's fingerprint matches the reference's: the (actor,
- * ordinal) identity is stable across windows only while the actor's
- * preceding sync-op structure agrees (see [[dporSsHistFps]]), so a
- * same-ordinal different-structure resolution is a different logical
- * event and does not resolve.
- */
+/** The per-window context for the sleep-set updates: the happens-before
+ * relation (DporPopHb) and the (actor, ordinal) to (position, fingerprint)
+ * map for resolving references. A reference resolves only when the
+ * position's fingerprint matches (see [[dporSsHistFps]]). */
 internal class DporSsCtx {
     private let hb: DporPopHb
     private let refPos: HashMap<String, (Int64, UInt64)>
@@ -363,11 +303,9 @@ internal class DporSsCtx {
         }
     }
 
-    /** The reference's position in this window (-1 when it did not
-     * execute here, or when the same (actor, ordinal) executed with a
-     * different structural prefix — a different logical event of a
-     * shifted trajectory; either way it cannot happen-before
-     * anything). */
+    /** The reference's position in this window, or -1 when it did not
+     * execute here or its (actor, ordinal) has a different structural
+     * prefix (a different logical event; it happens-before nothing). */
     internal func posOf(ref: DporSsRef): Int64 {
         match (refPos.get("${ref.actor}:${ref.ordinal}")) {
             case Some((p, fp)) =>
@@ -380,14 +318,10 @@ internal class DporSsCtx {
         }
     }
 
-    /** ref →hb e (the reference executed earlier in this window and
-     * happens-before the event's position; a read event is always
-     * notable, and DporPopHb.hbTo covers note-less references). A
-     * reference resolving at or after the event's position cannot
-     * happen-before it: hb is a subset of the recorded order, so a
-     * same-actor resolution past the event (an ordinal shift in a
-     * replayed window) is not program order — claiming it would
-     * over-block and skip a Mazurkiewicz class. */
+    /** ref →hb e: the reference resolved earlier in this window and
+     * happens-before the event (DporPopHb.hbTo covers note-less refs). A
+     * reference resolving at or after the event is never hb (hb ⊆ recorded
+     * order): claiming it would over-block and skip a Mazurkiewicz class. */
     internal func hbBefore(ref: DporSsRef, e: DporSsEventView): Bool {
         let p = posOf(ref)
         if (p < 0 || p >= e.pos) {
@@ -396,10 +330,10 @@ internal class DporSsCtx {
         return hb.hbTo(p, e.pos)
     }
 
-    /** Do the P-sequence's head markers happen-before e? `upto` < 0
-     * means all of them; otherwise only the first `upto` (the heads
-     * embedded before the wj where an update stopped — Algorithm 2
-     * line 37; lines 18/23 use all). */
+    /** Do the P-sequence's head markers happen-before e? `upto` < 0 means
+     * all of them, otherwise only the first `upto` (the heads embedded
+     * before the wj where an update stopped — Algorithm 2 line 37; lines
+     * 18/23 use all). */
     internal func headsHbBefore(psi: DporSsExpr, upto: Int64, e: DporSsEventView): Bool {
         var seen: Int64 = 0 // cjlint-ignore !G.VAR.02 the variable threads state across loop/algorithm iterations (accumulator or framework context); narrowing its scope would change semantics
         for (entry in psi.pSeq) {
@@ -427,10 +361,9 @@ internal class DporSsCtx {
         return false
     }
 
-    /** Does some D event that reads a variable OTHER than x
-     * happen-before e? (Algorithm 2 line 17 — the inherited-head case
-     * (C)1: the D heads read the inner expression's variable, which
-     * differs from x.) */
+    /** Does some D event reading a variable OTHER than x happen-before e?
+     * (Algorithm 2 line 17 — the inherited-head case (C)1: the D heads read
+     * the inner expression's variable, which differs from x.) */
     internal func anyDHbBeforeDiffVar(dset: ArrayList<DporSsRef>,
         x: DporWeakKeyNote, e: DporSsEventView): Bool {
         for (d in dset) {
@@ -444,8 +377,8 @@ internal class DporSsCtx {
         return false
     }
 
-    /** Does the reference read the key (an AtomicRead snapshot note
-     * matching x — the weak-weak match)? */
+    /** Does the reference read x, i.e. is it an AtomicRead snapshot
+     *  note matching it? */
     private func refReadsKey(ref: DporSsRef, x: DporWeakKeyNote): Bool {
         for (n in ref.keyNotes) {
             if (n.kind == PctSyncNoteKind.AtomicRead && dporSsKeyMatch(x, n)) {
@@ -457,8 +390,7 @@ internal class DporSsCtx {
 }
 
 /** The weak-weak key match: a live referent identity, or equal valid
- * offsets (the cross-window logical identity — the same rule as
- * dporWeakMatchesStrong, between two snapshots). */
+ * offsets (the same rule as dporWeakMatchesStrong, between snapshots). */
 internal func dporSsKeyMatch(a: DporWeakKeyNote, b: DporWeakKeyNote): Bool {
     match (a.key.value) {
         case Some(l) =>
@@ -475,21 +407,14 @@ internal func dporSsKeyMatch(a: DporWeakKeyNote, b: DporWeakKeyNote): Bool {
 }
 
 /**
- * UpdP(e, P, x, R) — Algorithm 2 line 29: update the expression's
- * P-sequence with the event. The scan walks the P's event entries (the
- * head markers only advance the block index): at the first entry el^C
- * that the event conflicts with (e ▷◁ C — it conflicts with something
- * in el's conflict set — or e ↔ el directly), the event joins el's
- * conflict set; at the first entry the event IS (the e = el identity
- * — the path realized the predicted event), the entry is removed (the
- * schedule's prefix is being consumed). Either way the update stopped
- * at block wj; if the event is a read on x that happens-after all the
- * heads e1..ej embedded before wj, and no previously encountered
- * read-x event happens-before it, the event would complete a
- * contained (the removal) or conflicting (the conflict) read-x
- * schedule — Block. Otherwise the event joins R (line 39) and the
- * update continues. No stop at all — Indep (the event touched nothing
- * in P).
+ * UpdP(e, P, x, R) — Algorithm 2 line 29. The scan walks the P's event
+ * entries (head markers only advance the block index): at the first entry
+ * el^C the event conflicts with (e ↔ el, or e ▷◁ C) it joins el's
+ * conflict set; at the entry the event IS (e = el) the entry is removed.
+ * Either way the update stopped at block wj: a pure read of x after all
+ * heads e1..ej embedded before wj and after no earlier read-x event
+ * would complete a contained or conflicting read-x-schedule — Sleep.
+ * Otherwise the event joins R (line 39) — Updated. No stop at all: Indep.
  */
 internal func dporSsUpdP(e: DporSsEventView, psi: DporSsExpr, ctx: DporSsCtx): DporSsRes {
     var heads: Int64 = 0 // the schedule heads embedded before the stop
@@ -504,9 +429,7 @@ internal func dporSsUpdP(e: DporSsEventView, psi: DporSsExpr, ctx: DporSsCtx): D
         }
         var hit = e.conflictsWith(entry.ref) // e ↔ el
         if (!hit) {
-            // e ▷◁ C_l: the event is dependent (same actor, or a shared
-            // key with a write) on something in el's accumulated
-            // conflict set.
+            // e ▷◁ C_l: dependent on something in el's conflict set.
             for (c in entry.conflicts) {
                 if (e.dependsOn(c)) {
                     hit = true
@@ -515,18 +438,14 @@ internal func dporSsUpdP(e: DporSsEventView, psi: DporSsExpr, ctx: DporSsCtx): D
             }
         }
         if (hit) {
-            // e ▷◁ C_l ∨ e ↔ el: the event joins el's conflict set.
             entry.conflicts.add(e.toRef())
             stopped = true
             break
         }
         if (e.actor == entry.ref.actor && e.ordinal == entry.ref.ordinal &&
             e.histFp == entry.ref.histFp && dporSsNotesMatch(entry.ref.keyNotes, e.keyNotes)) {
-            // e = el: the path realized the predicted event — the P
-            // sequence consumes it. The structural checks (the prefix
-            // fingerprint and the note signature) guard the ordinal
-            // shifts that data-dependent control flow (a retrying RMW)
-            // creates: a shifted (actor, ordinal) is a different event.
+            // e = el: the path realized the predicted event. The
+            // fingerprint and note-signature checks reject ordinal shifts.
             psi.pSeq.remove(at: idx)
             stopped = true
             break
@@ -548,16 +467,13 @@ internal func dporSsUpdP(e: DporSsEventView, psi: DporSsExpr, ctx: DporSsCtx): D
 }
 
 /**
- * UpdSE(e, ψ) — Algorithm 2 lines 12-27. The simple form (ψ =
- * P ⊳ x^R) forwards to UpdP. The nested form (ψ = P[ψ′]^D ⊳ x^R)
- * first runs UpdP on the outer P; on Indep the inherited cases
- * apply: (line 17) the event is a read on x that happens-after some
- * D head reading another variable — an inherited-schedule head
- * (case (C)1): block when it happens-after all the P heads and no
- * R read, else join R; (line 21) the inner update blocking: when the
- * inner's variable equals x, the event joins D and R and may block
- * (case (C)2), else it joins D; otherwise the inner's result is
- * forwarded.
+ * UpdSE(e, ψ) — Algorithm 2 lines 12-27. The simple form (P ⊳ x^R)
+ * forwards to UpdP. The nested form (P[ψ′]^D ⊳ x^R) runs UpdP on the
+ * outer P; on Indep the inherited cases apply: (line 17) a read on x
+ * after some D head reading another variable is an inherited-schedule
+ * head, case (C)1 — block if it is after all the P heads and no R read,
+ * else join R; (line 21) when the inner update blocks, the event joins D
+ * (and R, possibly blocking — case (C)2) iff the inner's variable is x.
  */
 internal func dporSsUpdSE(e: DporSsEventView, psi: DporSsExpr, ctx: DporSsCtx): DporSsRes {
     let r = dporSsUpdP(e, psi, ctx)
@@ -578,8 +494,7 @@ internal func dporSsUpdSE(e: DporSsEventView, psi: DporSsExpr, ctx: DporSsCtx): 
     let ri = dporSsUpdSE(e, innerExpr, ctx)
     if (ri == DporSsRes.Sleep) {
         if (dporSsKeyMatch(psi.varKey, innerExpr.varKey)) {
-            // Line 22-25: the case (C)2 inherited head on the
-            // same variable — joins D and R, and may block.
+            // Line 22-25: the case (C)2 head on the same variable.
             if (!ctx.anyHbBefore(psi.reads, e) && ctx.headsHbBefore(psi, -1, e)) {
                 psi.dset.add(e.toRef())
                 psi.reads.add(e.toRef())
@@ -600,10 +515,7 @@ internal func dporSsUpdSE(e: DporSsEventView, psi: DporSsExpr, ctx: DporSsCtx): 
  * The per-event step of UpdSeq (Algorithm 2 lines 7-11): block if any
  * expression blocks; otherwise update every expression and apply the
  * discard rule (after a write on y, every expression containing ⊳y at
- * any depth is discarded — a read-y-schedule can no longer be
- * completed). The caller stops at the first block at a fresh position
- * (the tail explored a duplicate class); the state is otherwise
- * evolved in place.
+ * any depth goes — a read-y-schedule can no longer be completed).
  */
 internal func dporSsProcessEvent(state: ArrayList<DporSsExpr>,
     e: DporSsEventView, ctx: DporSsCtx): DporSsRes {
@@ -633,18 +545,11 @@ internal func dporSsCloneState(state: ArrayList<DporSsExpr>): ArrayList<DporSsEx
 }
 
 /**
- * Inject the task-carried expressions anchored at the event into the
- * state (cloned — the task's pristine copies are never mutated): the
- * expression set created for the σ-block whose head the event just
- * realized enters the state right after that head's update, exactly
- * where the creating child-construction stored it. The head match is
- * the full (actor, ordinal, histFp) identity: entries whose heads
- * never execute in this window (blocks dropped by a later reversal)
- * never inject, and neither do entries whose head (actor, ordinal)
- * resolved on a different structural prefix (a shifted trajectory —
- * data-dependent control flow changed the actor's op structure, so
- * the same ordinal is a different logical event). Both misses only
- * under-block — sound.
+ * Inject clones of the task-carried expressions anchored at the event
+ * (the task's pristine copies are never mutated), right after that head's
+ * own update. Entries whose head never executes here, or resolves with a
+ * different structural prefix, never inject — both misses only
+ * under-block, which is sound.
  */
 internal func dporSsInject(task: DporPopTask, seg: DporSegmentData,
     segHistFp: UInt64, state: ArrayList<DporSsExpr>): Unit {
@@ -659,32 +564,23 @@ internal func dporSsInject(task: DporPopTask, seg: DporSegmentData,
 }
 
 /**
- * MkSchedChar(σ, E1, e, E2) — Algorithm 2 line 1, driver-side over the
- * RECORDED window of the race (p, q) (e at position p, the head e′ at
- * position q; E2 = positions p+1..q). The E2 decomposition: the
- * embedded marked σ-blocks (σ1..σm with their heads — the marked runs
- * within (p, q), each ending at its marked head) and the runs between
- * them, from which the NEW σ's own events (`sig` — the hb-predecessors
- * of e′ and e′ itself) are also removed: the P-sequence is E2's events
- * minus every σ member — the new one's and the embedded blocks' — with
- * the embedded blocks' heads kept as markers (wj′ = wj\σ). Returns the
- * schedule expressions — one set per key x the head READS that e WRITES
- * (typically one): the simple form Pm ⊳ x (the contained and conflicting
- * schedules) and one nested form Pi-1[φi] ⊳ x per embedded READ-schedule
- * σi per characterization φi created for it (the inherited schedules —
- * case (C), where the branch point Pi-1 is the P-sequence up to the σi
- * block's marker).
+ * MkSchedChar(σ, E1, e, E2) — Algorithm 2 line 1, over the RECORDED
+ * window of the race (p, q) (e at p, the head e′ at q; E2 = p+1..q). The
+ * P-sequence is E2's events minus every σ member — the new one's and the
+ * embedded blocks' — with the embedded heads kept as markers (wj′ =
+ * wj\σ). Returns, per key x the head purely READS that e WRITES, the
+ * simple form Pm ⊳ x (contained and conflicting schedules) and one
+ * nested form Pi-1[φi] ⊳ x per characterization φi of an embedded
+ * READ-schedule σi (the inherited schedules, case (C)).
  */
 internal func dporSsMkSchedChar(data: DporRunData, task: DporPopTask, // cjlint-ignore !G.FUN.01 single cohesive algorithm block; splitting it would scatter the invariant across helpers without simplifying any step
     histFps: Array<UInt64>, p: Int64, q: Int64, e: DporSsEventView, head: DporSsEventView,
     sig: ArrayList<Int64>): ArrayList<DporSsExpr> {
     let out = ArrayList<DporSsExpr>()
-    // The ∝ order's variables x: each key the head PURELY READS that e
-    // WRITES (the characterized races are eW ≲ eR — a write→read race on
-    // x; Algorithm 1 line 9 gates the characterization on e′.T = R, and
-    // the paper's setup E = E1·eW·w·eR has eW writing x — a segment that
-    // also writes x — a CAS's {load, compareAndSwap} — is T = W and
-    // heads no read-x-schedule).
+    // The variables x: each key the head PURELY READS that e WRITES (the
+    // characterized races are write→read on x — Algorithm 1 line 9 gates
+    // on e′.T = R; a segment that also writes x is T = W and heads no
+    // read-x-schedule).
     let mL = Int64(task.marks.size) // cjlint-ignore !G.VAR.02 the variable threads state across loop/algorithm iterations (accumulator or framework context); narrowing its scope would change semantics
     for (hn in head.keyNotes) { // cjlint-ignore !G.FUN.01 nesting mirrors the linear match>for>if structure of the validation/exploration algorithm; each level performs one distinct step with an early exit, so flattening would obscure the flow
         if (!(hn.kind == PctSyncNoteKind.AtomicRead)) {
@@ -703,13 +599,10 @@ internal func dporSsMkSchedChar(data: DporRunData, task: DporPopTask, // cjlint-
         if (!eWrites) {
             continue
         }
-        // The E2 decomposition: the runs of positions p+1..q-1.
-        // marked runs: the embedded σ-blocks (the head at each run's end);
-        // the w-runs are the unmarked positions between them. Build the
-        // flat P-entry list (the E2 events with the blocks' events removed
-        // but their heads kept as markers, at their block positions) and,
-        // per embedded block, the P-entry index its branch point truncates
-        // to (the Pi-1 length = the entries before the block's marker).
+        // E2 = positions p+1..q-1: a marked run is an embedded σ-block
+        // (its head at the run's end); build the flat P-entry list (the
+        // blocks' events removed, their heads kept as markers) and, per
+        // block, the P-entry index its branch point truncates to.
         let flat = ArrayList<DporSsPEntry>()
         let blocks = ArrayList<(Int64, Int64)>() // (piLen, headPos) per embedded block
         var k: Int64 = p + 1
@@ -720,8 +613,6 @@ internal func dporSsMkSchedChar(data: DporRunData, task: DporPopTask, // cjlint-
                     runEnd += 1
                 }
                 blocks.add((Int64(flat.size), runEnd))
-                // The block's events are REMOVED from the P; its head stays
-                // as a marker {e_i} at the block's position.
                 let headSeg = data.segments[runEnd]
                 flat.add(DporSsPEntry(isHead: true, ref: DporSsRef(
                     actor: headSeg.actor, ordinal: headSeg.ordinal,
@@ -729,9 +620,8 @@ internal func dporSsMkSchedChar(data: DporRunData, task: DporPopTask, // cjlint-
                     keyNotes: dporWeakenNotes(headSeg.keyNotes))))
                 k = runEnd + 1
             } else {
-                // The NEW σ's own events (the hb-predecessors of the head)
-                // are removed from the P as well (wj' = wj\σ): they re-run
-                // inside the child's pinned schedule, not around it.
+                // The new σ's own events are removed too (wj' = wj\σ): they
+                // re-run inside the child's pinned schedule, not around it.
                 var inSig = false
                 var si: Int64 = 0
                 while (si < Int64(sig.size)) {
@@ -750,19 +640,16 @@ internal func dporSsMkSchedChar(data: DporRunData, task: DporPopTask, // cjlint-
                 k += 1
             }
         }
-        // The simple form Pm ⊳ x (the full flat list — possibly empty: an
-        // empty P is inert for contained/conflicting schedules but still
-        // tracks the variable through the discard rule).
+        // The simple form Pm ⊳ x (the full flat list). An empty P is inert
+        // for the schedules but still tracks x through the discard rule.
         let simple = DporSsExpr(varKey: dporWeakenNote(hn)) // cjlint-ignore !G.VAR.02 the variable threads state across loop/algorithm iterations (accumulator or framework context); narrowing its scope would change semantics
         for (entry in flat) {
             simple.pSeq.add(entry.cloneEntry())
         }
         out.add(simple)
-        // The nested forms Pi-1[φi] ⊳ x per embedded read-schedule σi per
-        // characterization φi created for it. σi is a read-schedule iff
-        // its head was characterized (the entries anchored at the head
-        // exist only if the head purely read their variable when the
-        // characterization was created).
+        // The nested forms Pi-1[φi] ⊳ x, one per characterization φi
+        // created for an embedded block. σi is a read-schedule iff its head
+        // was characterized (entries exist only for a purely reading head).
         var bi: Int64 = 0
         while (bi < Int64(blocks.size)) {
             let (piLen, headPos) = blocks[bi] // cjlint-ignore !G.VAR.02 the variable threads state across loop/algorithm iterations (accumulator or framework context); narrowing its scope would change semantics
@@ -770,11 +657,9 @@ internal func dporSsMkSchedChar(data: DporRunData, task: DporPopTask, // cjlint-
             var f: Int64 = 0
             while (f < Int64(task.schedExprs.size)) {
                 let entry = task.schedExprs[f]
-                // The full (actor, ordinal, histFp) head identity, like
-                // dporSsInject: a shifted trajectory can realize the same
-                // (actor, ordinal) as a different structural event, and a
-                // binary match would attach the wrong φ to the nested
-                // characterization — silently skipping exploration.
+                // The full head identity, like dporSsInject: a shifted
+                // trajectory can realize the same (actor, ordinal) as a
+                // different event; a wrong φ silently skips classes.
                 if (entry.headActor == headSeg.actor && entry.headOrdinal == headSeg.ordinal &&
                     entry.headHistFp == histFps[headPos]) {
                     for (phi in entry.exprs) {

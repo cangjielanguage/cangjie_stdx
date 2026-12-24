@@ -13,22 +13,13 @@ import std.collection.HashSet
 import std.sync.AtomicInt64
 import std.sync.AtomicOptionReference
 
-/** The Serializability operation-count limit: histories with more
- *  operations than this are rejected by the validation guard instead of
- *  entering the permutation DFS (the model's search is factorial in the
- *  operation count). */
+/** Serializability operation-count limit: larger histories are rejected by
+ *  the validation guard instead of entering the factorial permutation DFS. */
 internal const SERIALIZABILITY_OP_LIMIT: Int64 = 10 // cjlint-ignore !G.VAR.02 the variable threads state across loop/algorithm iterations (accumulator or framework context); narrowing its scope would change semantics
 
-// Per-call state for one ConsistencyValidator.validate() invocation.
-//
-// A single validate() call drives a single-threaded pruning-tree DFS, so the
-// statistics and dead-end tracking below are not accessed concurrently and need
-// not be atomic. They are kept out of the ConsistencyValidator instance so that
-// parallel validate() calls (from parallel iteration execution) do not race on
-// shared instance fields. The only state that is shared across calls is the
-// memoisation tree (cachedTreeRoot/cachedTreeSize and the PermutationNode
-// children/cachedResult fields), which is already lock-free (ConcurrentHashMap +
-// AtomicOptionReference).
+// Per-call state of one validate() call, kept out of the ConsistencyValidator
+// instance so that parallel calls do not race. The DFS is single-threaded,
+// so these counters need no atomics.
 private class DfsContext {
     var operationChecks: Int64 = 0
     var cacheChecks: Int64 = 0
@@ -46,10 +37,8 @@ protected class ConsistencyValidator {
         private let reExecuteOperation!: (Any, OperationInvocation) -> EquatableObj
     ) {}
 
-    // Cross-call memoisation tree. Under parallel iteration execution, multiple
-    // validate() calls explore this tree concurrently; both fields are atomic
-    // and the PermutationNode internals are lock-free, so no extra
-    // synchronisation is required here.
+    // Cross-call memoisation tree (the only state shared between calls):
+    // both fields are atomic and the PermutationNode internals lock-free.
     private let cachedTreeRoot: AtomicOptionReference<PermutationNode> = AtomicOptionReference<PermutationNode>()
     private let cachedTreeSize: AtomicInt64 = AtomicInt64(-1)
 
@@ -59,10 +48,8 @@ protected class ConsistencyValidator {
         let po = computePartialOrder(history, consistencyModel)
 
         if (let Serializability <- consistencyModel && po.size > SERIALIZABILITY_OP_LIMIT) {
-            // factorial(20) is the largest count that fits Int64; render
-            // the exact permutation count only there, so the guard's own
-            // error path never throws an arithmetic overflow instead of
-            // the intended validation error.
+            // factorial(20) is the largest that fits Int64: exact counts are
+            // rendered only there, so the error path itself never overflows.
             let permutationText = if (po.size <= 20) {
                 "${factorial(po.size)} permutations"
             } else {
@@ -86,11 +73,8 @@ protected class ConsistencyValidator {
             )
         }
 
-        // Best-effort reuse of the cross-call memoisation tree. If the cached
-        // tree's size matches, reuse it; otherwise install a fresh root via CAS
-        // (losing the CAS just means another concurrent call installed its own
-        // root and we proceed with a local root for this call — correctness is
-        // unaffected, only memoisation sharing is best-effort).
+        // Reuse the cached tree if its size matches, else CAS in a fresh
+        // root. A lost CAS only forfeits sharing; correctness is unaffected.
         var treeRoot: PermutationNode
         let existingRoot = cachedTreeRoot.load()
         let existingSize = cachedTreeSize.load()
@@ -133,14 +117,9 @@ protected class ConsistencyValidator {
         let available = po.getAvailableOperations(placed)
 
         if (available.size == 0) {
-            // Terminal: in the operation DAG, `available` is empty exactly
-            // when every operation is already placed (the prefix is a
-            // complete linearization) — including the empty-history case,
-            // where zero operations exist at all. An empty history is
-            // vacuously consistent (no operation can mismatch), so the
-            // possibly-empty prefix is returned as the found permutation;
-            // the old `prefixOps.size > 0` guard instead reported a false
-            // inconsistency with zero operations checked.
+            // Terminal: `available` is empty exactly when every operation is
+            // placed, i.e. the prefix is a complete linearization. An empty
+            // history is vacuously consistent: its empty prefix is the match.
             ctx.foundPermutation = copyPermutation(prefixOps)
             return true
         }
@@ -158,10 +137,8 @@ protected class ConsistencyValidator {
             var consumedState = false
             var seqResult: ?EquatableObj = None
 
-            // Lock-free compute-once over the shared cachedResult. A successful
-            // CAS counts as a fresh operation check; a lost CAS means another
-            // concurrent validate() computed the equivalent (idempotent) result
-            // first and is counted as a cache hit.
+            // Lock-free compute-once over the shared cachedResult: a won
+            // CAS is a fresh operation check, a lost one a cache hit.
             let cachedOpt = child.cachedResult.load()
             if (let Some(cachedRes) <- cachedOpt) {
                 seqResult = Some(cachedRes)
@@ -181,8 +158,8 @@ protected class ConsistencyValidator {
                 if (child.cachedResult.compareAndSwap(None, Some(computedResult))) {
                     ctx.operationChecks += 1
                 } else {
-                    // Lost the race; the cached value is equivalent because
-                    // re-execution is idempotent for a given prefix.
+                    // Lost the race: the winner's result equals this one
+                    // (re-execution is idempotent for a given prefix).
                     ctx.cacheChecks += 1
                 }
                 seqResult = Some(computedResult)

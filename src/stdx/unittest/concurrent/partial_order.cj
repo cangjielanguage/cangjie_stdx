@@ -23,13 +23,8 @@ protected class PartialOrder {
     private let predecessors: ArrayList<PredecessorPair> = ArrayList<PredecessorPair>()
     private let predecessorMap: HashMap<Int64, ArrayList<Int64>> = HashMap<Int64, ArrayList<Int64>>()
     private let allOps: ArrayList<Int64> = ArrayList<Int64>()
-    // The O(1) membership companion of `allOps`: the list keeps insertion
-    // order (the DFS explores available operations in a deterministic
-    // order), while the set answers the contains queries that used to
-    // scan the list linearly — addPredecessor ran two of them per edge,
-    // so building the per-actor program order was already quadratic in
-    // the operation count, and the vector-clock order's O(k²) edges made
-    // the construction cubic.
+    // O(1) membership companion of `allOps`, whose insertion order the DFS
+    // relies on for a deterministic exploration order.
     private let allOpsSeen: HashSet<Int64> = HashSet<Int64>()
     
     protected PartialOrder() {}
@@ -128,8 +123,7 @@ protected func computePartialOrder(history: ConcurrentHistory, model: Consistenc
         case SequentialConsistency => perActorOrder(history)
         case Linearizability => perActorAndVCOrder(history)
         case Serializability => emptyOrder(history)
-        // Unreachable in practice (no validator is built for NoValidation);
-        // the empty order keeps this total without pretending to constrain.
+        // Unreachable (NoValidation builds no validator); keeps this total.
         case NoValidation => emptyOrder(history)
     }
 }
@@ -165,7 +159,7 @@ private func perActorAndVCOrder(history: ConcurrentHistory): PartialOrder {
         for (j in 0..allOps.size) {
             let opA = allOps[i]
             let opB = allOps[j]
-            if (opA.actorId != opB.actorId && vcHappensBefore(opA, opB)) {
+            if (opA.actorId != opB.actorId && vcHappensBefore(opA, opB)) { // cjlint-ignore !G.EXP.03 right operand is a pure predicate over the vector clocks; the short-circuit skips it for same-actor pairs
                 po.addPredecessor(opB.operationId, opA.operationId)
             }
         }

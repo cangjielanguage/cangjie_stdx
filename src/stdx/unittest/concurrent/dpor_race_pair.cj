@@ -14,19 +14,16 @@ import std.collection.HashMap
 /**
  * One reported data race: a pair of conflicting memory accesses (same
  * canonical address, at least one write, different actors) that no
- * happens-before edge orders — they could execute concurrently in a real
- * execution of the explored schedule. `pc` values are the instrumented
- * access sites; `addr` is the canonical (never-moved) allocation
- * address.
+ * happens-before edge orders. `pc` values are the instrumented access
+ * sites; `addr` is the canonical (never-moved) allocation address.
  *
- * The happens-before relation covers: program order within an actor,
- * release→acquire on the same lock/semaphore key (segment granularity —
- * a lock held across segments still orders whole segments), notify→
- * completed wait, child completion→join, and spawn→child's first
- * segment. Atomic operations contribute NO edges: their interleaving is
- * the DPOR oracle's business, and no read-from relation is derivable
- * from key identities alone — plain accesses ordered only through
- * atomics are therefore reported (conservative by design).
+ * The happens-before relation covers program order within an actor,
+ * release→acquire on the same lock/semaphore key (segment granularity: a
+ * lock held across segments still orders whole segments), notify→
+ * completed wait, child completion→join, and spawn→child's first segment.
+ * Atomic operations contribute NO edges (no read-from relation is
+ * derivable from key identities), so accesses ordered only through atomics
+ * are reported — conservative by design.
  */
 protected struct DporRacePair {
     public DporRacePair(
@@ -73,21 +70,16 @@ internal struct DporAccessRef {
     ) {}
 }
 
-/**
- * The per-window race scan: happens-before analysis over one run's
- * segments (see DporRacePair's contract). Returns the run's race pairs
- * (unordered sides; the driver dedupes repeated race keys).
- */
+/** The per-window race scan. Returns the run's race pairs with unordered
+ * sides; the driver dedupes repeated race keys. */
 internal func dporScanRaces(data: DporRunData): Array<DporRacePair> { // cjlint-ignore !G.FUN.01 single cohesive algorithm block; splitting it would scatter the invariant across helpers without simplifying any step
     let segs = data.segments
     let n = Int64(segs.size)
     if (n == 0) {
         return Array<DporRacePair>()
     }
-    // Without an mtrace runtime every segment's access list is empty
-    // (collectSegment short-circuits), so a race is impossible: skip the
-    // O(n²) happens-before construction and pairwise scan instead of
-    // paying them per window for a guaranteed-empty result.
+    // Without an mtrace runtime every access list is empty, so a race is
+    // impossible: skip the O(n²) happens-before work.
     var anyAccess = false // cjlint-ignore !G.VAR.02 the variable threads state across loop/algorithm iterations (accumulator or framework context); narrowing its scope would change semantics
     var probe: Int64 = 0
     while (probe < n) {
@@ -104,8 +96,7 @@ internal func dporScanRaces(data: DporRunData): Array<DporRacePair> { // cjlint-
     // --- happens-before adjacency (segment flat indices) ---
     let adj = Array<ArrayList<Int64>>(n, { _ => ArrayList<Int64>() })
 
-    // Program order: per actor, segments close in ordinal order, so
-    // consecutive list entries are consecutive ordinals.
+    // Program order: an actor's segments close in ordinal order.
     let lastOf = ArrayList<Int64>() // cjlint-ignore !G.VAR.02 the variable threads state across loop/algorithm iterations (accumulator or framework context); narrowing its scope would change semantics
     var i: Int64 = 0
     while (i < n) {
@@ -121,12 +112,10 @@ internal func dporScanRaces(data: DporRunData): Array<DporRacePair> { // cjlint-
         i += 1
     }
 
-    // Release→acquire on the same key: a Release-noting segment of one
-    // actor happens-before a later-closing Acquire-noting segment of
-    // another actor touching the same key (refEq). Closing order is
-    // execution order under the token protocol, and every successful
-    // acquire follows some release in that order, so all critical
-    // sections on one primitive end up HB-connected.
+    // Release→acquire on the same key (refEq): a Release-noting segment
+    // happens-before a later-closing Acquire-noting segment of another
+    // actor. Closing order is execution order under the token protocol,
+    // so the closure connects all critical sections on one primitive.
     var a: Int64 = 0
     while (a < n) { // cjlint-ignore !G.FUN.01 nesting mirrors the linear match>for>if structure of the validation/exploration algorithm; each level performs one distinct step with an early exit, so flattening would obscure the flow
         let sa = segs[a] // cjlint-ignore !G.VAR.02 the variable threads state across loop/algorithm iterations (accumulator or framework context); narrowing its scope would change semantics
@@ -145,8 +134,7 @@ internal func dporScanRaces(data: DporRunData): Array<DporRacePair> { // cjlint-
         a += 1
     }
 
-    // Spawn edges: the spawner's in-progress segment into the child's
-    // first segment.
+    // Spawn edges: spawner's in-progress segment into the child's first.
     for (e in data.spawnEdges) {
         let from = dporSegIndex(segs, e.spawner, e.spawnerOrdinal)
         let to = dporSegIndex(segs, e.child, 0)
@@ -205,8 +193,7 @@ internal func dporScanRaces(data: DporRunData): Array<DporRacePair> { // cjlint-
     return out.toArray()
 }
 
-/** Does `sa` carry a Release note and `sb` a later Acquire note of the
- * same key (identity)? */
+/** Release note in `sa` and Acquire note of the same key in `sb`? */
 private func dporNotesReleaseAcquire(sa: DporSegmentData, sb: DporSegmentData): Bool {
     for (na in sa.keyNotes where na.kind == PctSyncNoteKind.Release) {
         for (nb in sb.keyNotes) {
