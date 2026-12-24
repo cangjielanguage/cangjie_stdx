@@ -55,8 +55,11 @@
 [package.package-configuration."stdx.crypto.crypto"]
   compile-option = "-lcangjie-dynamicLoader-opensslFFI"
 
+# Only stdx.encoding.json contains local-mode syntax, so local mode is enabled for this
+# package alone. cjc rejects local mode together with mock (see cangjie_docs PR 707),
+# hence mock is always off here; `cjpm build --mock` keeps mock support in every other package.
 [package.package-configuration."stdx.encoding.json"]
-  compile-option = "-lstdx.encoding.jsonFFI"
+  compile-option = "--experimental --enable-local-mode --mock=off -lstdx.encoding.jsonFFI"
 
 [package.package-configuration."stdx.encoding.json.stream"]
   compile-option = "-lstdx.encoding.json.streamFFI"
@@ -80,41 +83,36 @@
   compile-option = "-L build-script-cache/flatbuffers-private/flatbuffers -lflatbuffers"
 
 [target.x86_64-unknown-linux-gnu]
-  compile-option = "--experimental --enable-local-mode"
   link-option = "-L target/linux_ohos_aarch64_cjnative/static/stdx -L target/linux_x86_64_cjnative/static/stdx -L target/mock/linux_x86_64_cjnative/static/stdx -lstdx.fuzzFFI"
   [target.x86_64-unknown-linux-gnu.bin-dependencies.package-option]
     flatbuffers = "./build-script-cache/flatbuffers-private/flatbuffers/flatbuffers.cjo"
 
 [target.aarch64-unknown-linux-gnu]
-  compile-option = "--experimental --enable-local-mode"
   link-option = "-L target/linux_ohos_aarch64_cjnative/static/stdx -L target/linux_aarch64_cjnative/static/stdx -L target/mock/linux_aarch64_cjnative/static/stdx -lstdx.fuzzFFI"
   [target.aarch64-unknown-linux-gnu.bin-dependencies.package-option]
     flatbuffers = "./build-script-cache/flatbuffers-private/flatbuffers/flatbuffers.cjo"
 
 [target.aarch64-apple-darwin]
-  compile-option = "--experimental --enable-local-mode"
   link-option = "-L target/darwin_aarch64_cjnative/static/stdx -L /tmp/stdx/target/release/stdx -L target/mock/darwin_aarch64_cjnative/static/stdx -undefined suppress -flat_namespace -lstdx.fuzzFFI"
   [target.aarch64-apple-darwin.bin-dependencies.package-option]
     flatbuffers = "./build-script-cache/flatbuffers-private/flatbuffers/flatbuffers.cjo"
 
 [target.x86_64-apple-darwin]
-  compile-option = "--experimental --enable-local-mode"
   link-option = "-L target/darwin_x86_64_cjnative/static/stdx -L /tmp/stdx/target/release/stdx -L target/mock/darwin_x86_64_cjnative/static/stdx -undefined suppress -flat_namespace -lstdx.fuzzFFI"
   [target.x86_64-apple-darwin.bin-dependencies.package-option]
     flatbuffers = "./build-script-cache/flatbuffers-private/flatbuffers/flatbuffers.cjo"
 
 [target.x86_64-w64-mingw32]
-  compile-option = "--experimental --enable-local-mode"
   link-option = "-L target/windows_x86_64_cjnative/static/stdx -L target/mock/windows_x86_64_cjnative/static/stdx -lpthread -lws2_32 -lcrypt32"
   [target.x86_64-w64-mingw32.bin-dependencies.package-option]
     flatbuffers = "./build-script-cache/flatbuffers-private/flatbuffers/flatbuffers.cjo"
 
 [target.x86_64-linux-ohos]
-  compile-option = "--experimental --enable-local-mode -B \"${DEVECO_CANGJIE_HOME}/build-tools/third_party/llvm/bin\" -B \"${DEVECO_OH_NATIVE_HOME}/sysroot/usr/lib/x86_64-linux-ohos\" -L \"${DEVECO_OH_NATIVE_HOME}/sysroot/usr/lib/x86_64-linux-ohos\" -L \"${DEVECO_OH_NATIVE_HOME}/llvm/lib/clang/15.0.4/lib/x86_64-linux-ohos\" -L \"${DEVECO_OH_NATIVE_HOME}/llvm/lib/x86_64-linux-ohos\" --sysroot \"${DEVECO_OH_NATIVE_HOME}/sysroot\""
+  compile-option = "-B \"${DEVECO_CANGJIE_HOME}/build-tools/third_party/llvm/bin\" -B \"${DEVECO_OH_NATIVE_HOME}/sysroot/usr/lib/x86_64-linux-ohos\" -L \"${DEVECO_OH_NATIVE_HOME}/sysroot/usr/lib/x86_64-linux-ohos\" -L \"${DEVECO_OH_NATIVE_HOME}/llvm/lib/clang/15.0.4/lib/x86_64-linux-ohos\" -L \"${DEVECO_OH_NATIVE_HOME}/llvm/lib/x86_64-linux-ohos\" --sysroot \"${DEVECO_OH_NATIVE_HOME}/sysroot\""
   [target.x86_64-linux-ohos.bin-dependencies.package-option]
     flatbuffers = "./build-script-cache/flatbuffers-private/flatbuffers/flatbuffers.cjo"
 
 [target.aarch64-linux-ohos]
-  compile-option = "--experimental --enable-local-mode -L target/release/stdx -L target/debug/stdx -B \"${DEVECO_CANGJIE_HOME}/build-tools/third_party/llvm/bin\" -B \"${DEVECO_OH_NATIVE_HOME}/sysroot/usr/lib/aarch64-linux-ohos\" -L \"${DEVECO_OH_NATIVE_HOME}/sysroot/usr/lib/aarch64-linux-ohos\" -L \"${DEVECO_OH_NATIVE_HOME}/llvm/lib/clang/15.0.4/lib/aarch64-linux-ohos\" -L \"${DEVECO_OH_NATIVE_HOME}/llvm/lib/aarch64-linux-ohos\" --sysroot \"${DEVECO_OH_NATIVE_HOME}/sysroot\""
+  compile-option = "-L target/release/stdx -L target/debug/stdx -B \"${DEVECO_CANGJIE_HOME}/build-tools/third_party/llvm/bin\" -B \"${DEVECO_OH_NATIVE_HOME}/sysroot/usr/lib/aarch64-linux-ohos\" -L \"${DEVECO_OH_NATIVE_HOME}/sysroot/usr/lib/aarch64-linux-ohos\" -L \"${DEVECO_OH_NATIVE_HOME}/llvm/lib/clang/15.0.4/lib/aarch64-linux-ohos\" -L \"${DEVECO_OH_NATIVE_HOME}/llvm/lib/aarch64-linux-ohos\" --sysroot \"${DEVECO_OH_NATIVE_HOME}/sysroot\""
   [target.aarch64-linux-ohos.bin-dependencies.package-option]
     flatbuffers = "./build-script-cache/flatbuffers-private/flatbuffers/flatbuffers.cjo"
